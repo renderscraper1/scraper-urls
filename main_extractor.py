@@ -369,6 +369,58 @@ def guardar_atomico_texto(ruta_destino: str, contenido: str) -> None:
     os.replace(tmp_path, ruta_destino)
 
 
+def enviar_notificacion_telegram(
+    token: str,
+    chat_id: str,
+    nuevas_count: int,
+    total_urls: int,
+    total_tiendas: int,
+    urls_verificadas: List[Dict[str, Any]],
+) -> None:
+    if not token or not chat_id or nuevas_count == 0:
+        return
+
+    tiendas_corrida = defaultdict(int)
+    for item in urls_verificadas:
+        raiz = item["dominio_raiz"]
+        tiendas_corrida[raiz] += 1
+
+    desglose_lines = []
+    for dom, count in sorted(tiendas_corrida.items(), key=lambda x: x[1], reverse=True):
+        desglose_lines.append(f"• <b>{dom}</b>: {count} URL(s)")
+
+    muestras = [item["url"] for item in urls_verificadas[:5]]
+    muestras_str = "\n".join(f"🔗 {u}" for u in muestras)
+
+    mensaje = (
+        f"🚨 <b>Extractor de URLs por EAN - Nuevas URLs encontradas</b>\n\n"
+        f"📊 <b>Resumen de la corrida:</b>\n"
+        f"• Nuevas URLs verificadas: <b>{nuevas_count}</b>\n"
+        f"• Total acumulado URLs: <b>{total_urls}</b>\n"
+        f"• Total acumulado Tiendas: <b>{total_tiendas}</b>\n\n"
+        f"🛒 <b>Desglose de tiendas (esta corrida):</b>\n"
+        + ("\n".join(desglose_lines) if desglose_lines else "Ninguna") + "\n\n"
+        f"🌐 <b>Ejemplos de URLs nuevas (hasta 5):</b>\n"
+        + (muestras_str if muestras_str else "Ninguna")
+    )
+
+    url_api = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": mensaje,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    try:
+        resp = requests.post(url_api, json=payload, timeout=10)
+        if resp.status_code == 200:
+            print("[Telegram] Notificación enviada exitosamente.")
+        else:
+            print(f"[Telegram Aviso] Error al enviar notificación: HTTP {resp.status_code} - {resp.text}")
+    except Exception as e:
+        print(f"[Telegram Error] Excepción al enviar notificación: {e}")
+
+
 # ==============================================================================
 # 4. ORQUESTACIÓN PRINCIPAL (ACUMULATIVA + ESCRITURA ATÓMICA)
 # ==============================================================================
@@ -520,6 +572,22 @@ def main() -> None:
         )
     print(f"\nArchivos actualizados de forma atómica y acumulativa:\n - {OUTPUT_JSON}\n - {OUTPUT_TXT}")
     print("=" * 82)
+
+    if len(urls_verificadas) > 0:
+        bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+        if bot_token and chat_id:
+            print("\n[Telegram] Enviando notificación de nuevas URLs...")
+            enviar_notificacion_telegram(
+                token=bot_token,
+                chat_id=chat_id,
+                nuevas_count=len(urls_verificadas),
+                total_urls=len(todas_urls_combinadas),
+                total_tiendas=len(tiendas_ordenadas),
+                urls_verificadas=urls_verificadas,
+            )
+        else:
+            print("\n[Telegram Aviso] Se encontraron URLs nuevas pero TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID no están configurados.")
 
 
 if __name__ == "__main__":
