@@ -12,6 +12,8 @@ from typing import Any, Dict, List, Set, Tuple
 from urllib.parse import quote_plus, unquote, urlparse
 
 import requests
+from google import genai
+from google.genai import types
 from supabase import Client, create_client
 
 OUTPUT_JSON = "urls_con_ean_verificado.json"
@@ -337,6 +339,7 @@ def verificar_url_con_ean(
         "plataforma": "",
         "tiene_precio_visible": False,
         "http_status": 0,
+        "_html_raw": "",
     }
 
     try:
@@ -375,6 +378,7 @@ def verificar_url_con_ean(
         resultado["ubicacion_ean"] = ubicaciones
         resultado["plataforma"] = plataforma
         resultado["tiene_precio_visible"] = tiene_precio
+        resultado["_html_raw"] = html_raw
 
         with PRINT_LOCK:
             print(
@@ -387,6 +391,130 @@ def verificar_url_con_ean(
             print(f"  [error ] {resultado['dominio']} -> {type(e).__name__}")
 
     return resultado
+
+
+# ==============================================================================
+# 3.1 ANÁLISIS CON GEMINI (SDK google-genai)
+# ==============================================================================
+def extraer_fragmentos_html(html_raw: str, ean: str) -> str:
+    fragmentos = []
+
+    # 1. JSON-LD
+    bloques_jsonld = re.findall(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        html_raw,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    for b in bloques_jsonld:
+        if ean in b:
+            fragmentos.append(f"--- JSON-LD ---\n{b[:1500]}")
+
+    # 2. Meta tags
+    metas = re.findall(r"<meta[^>]+>", html_raw, flags=re.IGNORECASE)
+    for m in metas:
+        if ean in m:
+            fragmentos.append(f"--- META TAG ---\n{m}")
+
+    # 3. Scripts con EAN
+    scripts = re.findall(
+        r"<script[^>]*>(.*?)</script>",
+        html_raw,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    for s in scripts:
+        if ean in s:
+            fragmentos.append(f"--- SCRIPT JS ---\n{s[:1500]}")
+
+    # 4. Contexto alrededor del EAN
+    idx = html_raw.find(ean)
+    if idx != -1:
+        inicio = max(0, idx - 500)
+        fin = min(len(html_raw), idx + 500)
+        contexto = html_raw[inicio:fin]
+        fragmentos.append(f"--- CONTEXTO HTML ALREDEDOR DEL EAN ---\n{contexto}")
+
+    # 5. Enlaces de categorías
+    enlaces = re.findall(
+        r'<a\s+[^>]*href=["\']([^"\']*(?:categoria|cat|collection|catalog|productos|shop|store|departamento)[^"\']*)["\'][^>]*>(.*?)</a>',
+        html_raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    enlaces_str = "\n".join(f"- URL: {href} | Texto: {re.sub(r'<[^>]+>', '', txt).strip()}" for href, txt in enlaces[:30])
+    if enlaces_str:
+        fragmentos.append(f"--- ENLACES DE CATEGORÍAS/NAVEGACIÓN ---\n{enlaces_str}")
+
+    return "\n\n".join(fragmentos) if fragmentos else f"--- HTML RAW PARCIAL ---\n{html_raw[:3000]}"
+
+
+def analizar_tienda_con_gemini(dominio_raiz: str, html_raw: str, ean: str) -> Dict[str, Any]:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return {}
+
+    try:
+        client = genai.Client(api_key=api_key)
+    except Exception as e:
+        print(f"[Gemini Error] No se pudo inicializar genai client para {dominio_raiz}: {e}")
+        return {}
+
+    fragmentos = extraer_fragmentos_html(html_raw, ean)
+
+    prompt = (
+        f"Analiza los siguientes fragmentos HTML extraídos de la tienda online '{dominio_raiz}' donde aparece el producto con EAN {ean}.\n"
+        f"Devuelve ÚNICAMENTE un objeto JSON válido con la siguiente estructura exacta:\n"
+        "{\n"
+        '  "es_tienda_real": boolean,\n'
+        '  "motivo_descarte": string,\n'
+        '  "estrategia_recomendada": "api_vtex" | "api_woocommerce" | "api_shopify" | "json_ld" | "next_data" | "html_css",\n'
+        '  "campos_detectados": {\n'
+        '    "ean": string,\n'
+        '    "nombre": string,\n'
+        '    "marca": string,\n'
+        '    "precio": string,\n'
+        '    "cat1": string,\n'
+        '    "cat2": string,\n'
+        '    "imagen": string\n'
+        "  },\n"
+        '  "urls_categorias_muestra": [string]\n'
+        "}\n\n"
+        f"Fragmentos HTML:\n{fragmentos}"
+    )
+
+    models_a_probar = ["gemini-3.1-flash-lite", "gemini-2.5-flash"]
+    respuesta_texto = None
+
+    for modelo in models_a_probar:
+        try:
+            print(f"[Gemini] Analizando tienda {dominio_raiz} con modelo {modelo}...")
+            response = client.models.generate_content(
+                model=modelo,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                ),
+            )
+            respuesta_texto = response.text
+            if respuesta_texto:
+                break
+        except Exception as e:
+            print(f"[Gemini Aviso] Modelo {modelo} falló por cuota/timeout/error para {dominio_raiz}: {e}")
+            time.sleep(1.5)
+
+    if not respuesta_texto:
+        print(f"[Gemini Aviso] Gemini falló o agotó modelos para {dominio_raiz}. Se continúa sin análisis.")
+        return {}
+
+    try:
+        texto_limpio = respuesta_texto.strip()
+        if texto_limpio.startswith("```"):
+            texto_limpio = re.sub(r"^```(?:json)?\s*", "", texto_limpio)
+            texto_limpio = re.sub(r"\s*```$", "", texto_limpio)
+        analisis_json = json.loads(texto_limpio)
+        return analisis_json
+    except Exception as e:
+        print(f"[Gemini Error] Error parseando JSON de Gemini para {dominio_raiz}: {e}")
+        return {}
 
 
 def guardar_atomico_texto(ruta_destino: str, contenido: str) -> None:
@@ -411,6 +539,7 @@ def enviar_notificacion_telegram(
     total_urls: int,
     total_tiendas: int,
     urls_verificadas: List[Dict[str, Any]],
+    tiendas_ordenadas: List[Dict[str, Any]],
 ) -> None:
     if not token or not chat_id or nuevas_count == 0:
         return
@@ -427,14 +556,34 @@ def enviar_notificacion_telegram(
     muestras = [item["url"] for item in urls_verificadas[:5]]
     muestras_str = "\n".join(f"🔗 {u}" for u in muestras)
 
+    # Resumen de análisis Gemini para la corrida o tiendas nuevas
+    gemini_analizadas_count = sum(1 for t in tiendas_ordenadas if t.get("dominio") in tiendas_corrida and t.get("analisis_gemini"))
+    gemini_summary_lines = []
+    for t in tiendas_ordenadas:
+        if t.get("dominio") in tiendas_corrida and t.get("analisis_gemini"):
+            analisis = t["analisis_gemini"]
+            est = analisis.get("estrategia_recomendada", "N/A")
+            real = "Sí" if analisis.get("es_tienda_real") else "No"
+            gemini_summary_lines.append(f"• <b>{t['dominio']}</b>: Real={real} | Estrategia: <code>{est}</code>")
+
     mensaje = (
         f"🚨 <b>Extractor de URLs por EAN - Nuevas URLs encontradas</b>\n\n"
         f"📊 <b>Resumen de la corrida:</b>\n"
         f"• Nuevas URLs verificadas: <b>{nuevas_count}</b>\n"
         f"• Total acumulado URLs: <b>{total_urls}</b>\n"
-        f"• Total acumulado Tiendas: <b>{total_tiendas}</b>\n\n"
+        f"• Total acumulado Tiendas: <b>{total_tiendas}</b>\n"
+        f"• Tiendas analizadas por Gemini: <b>{gemini_analizadas_count}</b>\n\n"
         f"🛒 <b>Desglose de tiendas (esta corrida):</b>\n"
         + ("\n".join(desglose_lines) if desglose_lines else "Ninguna") + "\n\n"
+    )
+
+    if gemini_summary_lines:
+        mensaje += (
+            f"🤖 <b>Análisis Gemini (tiendas nuevas):</b>\n"
+            + "\n".join(gemini_summary_lines[:10]) + "\n\n"
+        )
+
+    mensaje += (
         f"🌐 <b>Ejemplos de URLs nuevas (hasta 5):</b>\n"
         + (muestras_str if muestras_str else "Ninguna")
     )
@@ -511,7 +660,7 @@ def main() -> None:
         if idx < len(muestra):
             time.sleep(random.uniform(pause_min, pause_max))
 
-    print(f"\n[3/3] Entrando a {len(urls_candidatas)} URLs candidatas nuevas en paralelo (workers: {max_workers})...")
+    print(f"\n[3/3] Entrando al análisis de {len(urls_candidatas)} URLs candidatas nuevas en paralelo (workers: {max_workers})...")
     urls_verificadas: List[Dict[str, Any]] = []
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -556,14 +705,18 @@ def main() -> None:
             "cantidad_urls_verificadas": 0,
             "ubicaciones_ean_detectadas": set(),
             "urls_muestra": [],
+            "analisis_gemini": {},
             "_urls_vistas": set(),
         }
     )
 
+    # Cargar datos de tiendas previas (incluyendo analisis_gemini si ya lo tenían)
     for dom_prev, t_prev in tiendas_previas_map.items():
         g = por_tienda[dom_prev]
         g["dominio"] = dom_prev
         g["plataforma"] = t_prev.get("plataforma", "")
+        if t_prev.get("analisis_gemini"):
+            g["analisis_gemini"] = t_prev.get("analisis_gemini")
         for ub in t_prev.get("ubicaciones_ean_detectadas", []):
             g["ubicaciones_ean_detectadas"].add(ub)
         for m in t_prev.get("urls_muestra", []):
@@ -571,6 +724,10 @@ def main() -> None:
             if u_m and u_m not in g["_urls_vistas"]:
                 g["_urls_vistas"].add(u_m)
                 g["urls_muestra"].append(m)
+
+    # Mapear _html_raw y ean por URL verificada para análisis de Gemini
+    html_raw_por_url = {item["url"]: item.get("_html_raw", "") for item in urls_verificadas}
+    ean_por_url = {item["url"]: item.get("ean_buscado", "") for item in urls_verificadas}
 
     for item in urls_verificadas:
         raiz = item["dominio_raiz"]
@@ -591,6 +748,54 @@ def main() -> None:
                 "tiene_precio_visible": item["tiene_precio_visible"],
             })
 
+    # Ejecutar análisis con Gemini (solo 1 vez por dominio raíz nuevo que aún no tenga campo "analisis_gemini")
+    print("\n[Gemini] Verificando análisis de tiendas con Gemini...")
+    for raiz, info in por_tienda.items():
+        if not info.get("analisis_gemini"):
+            # Buscar una URL muestra con html_raw disponible
+            html_raw_snippet = ""
+            ean_usado = ""
+            for m in info["urls_muestra"]:
+                u = m["url"]
+                if u in html_raw_por_url and html_raw_por_url[u]:
+                    html_raw_snippet = html_raw_por_url[u]
+                    ean_usado = ean_por_url.get(u, m.get("ean", ""))
+                    break
+            
+            # Si no está en memoria pero está en urls_muestra, intentar fetch rápido
+            if not html_raw_snippet and info["urls_muestra"]:
+                u_ejemplo = info["urls_muestra"][0]["url"]
+                ean_usado = info["urls_muestra"][0]["ean"]
+                try:
+                    resp_ex = requests.get(u_ejemplo, headers=HEADERS_HTTP, timeout=12)
+                    if resp_ex.status_code == 200:
+                        html_raw_snippet = resp_ex.text
+                except Exception:
+                    pass
+
+            if html_raw_snippet and ean_usado:
+                print(f"[Gemini] Ejecutando análisis para tienda nueva: {raiz}")
+                analisis_res = analizar_tienda_con_gemini(raiz, html_raw_snippet, ean_usado)
+                if analisis_res:
+                    info["analisis_gemini"] = analisis_res
+                else:
+                    info["analisis_gemini"] = {
+                        "es_tienda_real": False,
+                        "motivo_descarte": "Fallo o timeout en análisis Gemini",
+                        "estrategia_recomendada": "html_css",
+                        "campos_detectados": {},
+                        "urls_categorias_muestra": []
+                    }
+                time.sleep(1.0)
+            else:
+                info["analisis_gemini"] = {
+                    "es_tienda_real": False,
+                    "motivo_descarte": "Sin HTML disponible para análisis",
+                    "estrategia_recomendada": "html_css",
+                    "campos_detectados": {},
+                    "urls_categorias_muestra": []
+                }
+
     tiendas_ordenadas = []
     for raiz, info in por_tienda.items():
         info.pop("_urls_vistas", None)
@@ -599,6 +804,10 @@ def main() -> None:
         tiendas_ordenadas.append(info)
 
     tiendas_ordenadas.sort(key=lambda x: x["cantidad_urls_verificadas"], reverse=True)
+
+    # Limpiar clave interna _html_raw de todas_las_urls_verificadas antes de guardar
+    for u_item in todas_urls_combinadas:
+        u_item.pop("_html_raw", None)
 
     salida = {
         "total_eans_buscados": total_eans_previos + len(muestra),
@@ -640,6 +849,7 @@ def main() -> None:
                 total_urls=len(todas_urls_combinadas),
                 total_tiendas=len(tiendas_ordenadas),
                 urls_verificadas=urls_verificadas,
+                tiendas_ordenadas=tiendas_ordenadas,
             )
         else:
             print("\n[Telegram Aviso] Se encontraron URLs nuevas pero TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID no están configurados.")

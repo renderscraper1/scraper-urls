@@ -63,6 +63,7 @@ jobs:
           VERIFICATION_WORKERS: ${{ github.event.inputs.verification_workers || secrets.VERIFICATION_WORKERS || '5' }}
           YAHOO_PAUSE_MIN: ${{ github.event.inputs.yahoo_pause_min || secrets.YAHOO_PAUSE_MIN || '3.0' }}
           YAHOO_PAUSE_MAX: ${{ github.event.inputs.yahoo_pause_max || secrets.YAHOO_PAUSE_MAX || '6.0' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           cd target_repo
           pip install -r requirements.txt
