@@ -106,6 +106,41 @@ def es_url_candidata_valida(url: str, excluir_raices: Set[str]) -> bool:
     return True
 
 
+def cargar_urls_conocidas() -> Set[str]:
+    conocidas = set()
+    if os.path.exists(OUTPUT_JSON):
+        try:
+            with open(OUTPUT_JSON, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                for u_item in data.get("todas_las_urls_verificadas", []):
+                    u = u_item.get("url")
+                    if u:
+                        conocidas.add(u.strip())
+        except Exception as e:
+            print(f"[Aviso] Error leyendo {OUTPUT_JSON}: {e}")
+
+    if os.path.exists(OUTPUT_TXT):
+        try:
+            with open(OUTPUT_TXT, "r", encoding="utf-8") as f:
+                for line in f:
+                    u = line.strip()
+                    if u:
+                        conocidas.add(u)
+        except Exception as e:
+            print(f"[Aviso] Error leyendo {OUTPUT_TXT}: {e}")
+
+    try:
+        os.makedirs("/tmp", exist_ok=True)
+        with open("/tmp/urls_ya_conocidas.txt", "w", encoding="utf-8") as f:
+            for u in sorted(conocidas):
+                f.write(u + "\n")
+        print(f"[Init] {len(conocidas)} URLs ya conocidas cargadas y guardadas en /tmp/urls_ya_conocidas.txt")
+    except Exception as e:
+        print(f"[Aviso] No se pudo escribir /tmp/urls_ya_conocidas.txt: {e}")
+
+    return conocidas
+
+
 # ==============================================================================
 # 1. SELECCIÓN DE EANS DESDE SUPABASE (CATALOGO_COMPLETO Y PRODUCTOS_VALIDOS)
 # ==============================================================================
@@ -430,6 +465,24 @@ def main() -> None:
     except ValueError:
         cant = 40
 
+    try:
+        max_workers = int(os.getenv("VERIFICATION_WORKERS", "5").strip())
+    except ValueError:
+        max_workers = 5
+
+    try:
+        pause_min = float(os.getenv("YAHOO_PAUSE_MIN", "3.0").strip())
+    except ValueError:
+        pause_min = 3.0
+
+    try:
+        pause_max = float(os.getenv("YAHOO_PAUSE_MAX", "6.0").strip())
+    except ValueError:
+        pause_max = 6.0
+
+    print(f"\n[0/3] Cargando URLs ya conocidas de {OUTPUT_JSON} y {OUTPUT_TXT}...")
+    urls_conocidas = cargar_urls_conocidas()
+
     print(f"\n[1/3] Seleccionando {cant} EANs desde Supabase...")
     muestra, ya_conocidos = obtener_eans_muestra(cantidad=cant)
     print(f"      Cadenas ya scrapeadas en productos_validos (omitidas): {len(ya_conocidos)} dominios")
@@ -445,21 +498,23 @@ def main() -> None:
             u_limpia = limpiar_url(u_raw)
             if not u_limpia or not es_url_candidata_valida(u_limpia, ya_conocidos):
                 continue
+            if u_limpia in urls_conocidas:
+                continue
             if u_limpia not in urls_candidatas:
                 urls_candidatas[u_limpia] = item
                 nuevas_en_paso += 1
 
         print(
             f"      ({idx}/{len(muestra)}) [{item['cat1']}] {item['ean']} "
-            f"({item['nombre'][:25]}...) | {diag} | +{nuevas_en_paso} URLs (Total: {len(urls_candidatas)})"
+            f"({item['nombre'][:25]}...) | {diag} | +{nuevas_en_paso} URLs nuevas (Total candidatas: {len(urls_candidatas)})"
         )
         if idx < len(muestra):
-            time.sleep(random.uniform(2.0, 3.8))
+            time.sleep(random.uniform(pause_min, pause_max))
 
-    print(f"\n[3/3] Entrando a {len(urls_candidatas)} URLs en paralelo para verificar si muestran el EAN...")
+    print(f"\n[3/3] Entrando a {len(urls_candidatas)} URLs candidatas nuevas en paralelo (workers: {max_workers})...")
     urls_verificadas: List[Dict[str, Any]] = []
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futuros = {
             pool.submit(verificar_url_con_ean, url, item, ya_conocidos): url
             for url, item in urls_candidatas.items()

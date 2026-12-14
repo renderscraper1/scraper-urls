@@ -8,6 +8,21 @@ on:
         required: false
         default: "40"
         type: string
+      verification_workers:
+        description: "Workers de verificación paralela"
+        required: false
+        default: "5"
+        type: string
+      yahoo_pause_min:
+        description: "Pausa mínima Yahoo AR (seg)"
+        required: false
+        default: "3.0"
+        type: string
+      yahoo_pause_max:
+        description: "Pausa máxima Yahoo AR (seg)"
+        required: false
+        default: "6.0"
+        type: string
   schedule:
     - cron: "0 4 * * *"
 
@@ -45,6 +60,9 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           CANTIDAD_EANS: ${{ github.event.inputs.cantidad_eans || '40' }}
+          VERIFICATION_WORKERS: ${{ github.event.inputs.verification_workers || secrets.VERIFICATION_WORKERS || '5' }}
+          YAHOO_PAUSE_MIN: ${{ github.event.inputs.yahoo_pause_min || secrets.YAHOO_PAUSE_MIN || '3.0' }}
+          YAHOO_PAUSE_MAX: ${{ github.event.inputs.yahoo_pause_max || secrets.YAHOO_PAUSE_MAX || '6.0' }}
         run: |
           cd target_repo
           pip install -r requirements.txt
