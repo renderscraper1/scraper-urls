@@ -72,19 +72,26 @@ jobs:
       - name: Commit y Push si hay cambios en URLs verificadas
         run: |
           cd target_repo
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git status
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Limpiar los archivos temporales copiados del repo extractor para no bloquear rebase
+          rm -f main_extractor.py
+          git checkout -- requirements.txt
+
           git add urls_con_ean_verificado.json urls_verificadas.txt || true
           if git diff --staged --quiet; then
             echo "No hay cambios nuevos en las URLs verificadas."
           else
             git commit -m "chore: actualizar URLs verificadas por EAN automáticamente"
-            git pull --rebase origin main || {
-              git checkout --ours urls_con_ean_verificado.json urls_verificadas.txt || true
-              git add urls_con_ean_verificado.json urls_verificadas.txt
-              git rebase --continue || git rebase --abort
-              git pull --no-rebase origin main
-            }
-            git push origin main
+            for i in 1 2 3; do
+              if git pull --rebase origin main; then
+                git push origin main && break
+              else
+                git checkout --ours urls_con_ean_verificado.json urls_verificadas.txt || true
+                git add urls_con_ean_verificado.json urls_verificadas.txt
+                git rebase --continue || git rebase --abort
+              fi
+              sleep 2
+            done
           fi
