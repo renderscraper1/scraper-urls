@@ -80,5 +80,11 @@ jobs:
             echo "No hay cambios nuevos en las URLs verificadas."
           else
             git commit -m "chore: actualizar URLs verificadas por EAN automáticamente"
+            git pull --rebase origin main || {
+              git checkout --ours urls_con_ean_verificado.json urls_verificadas.txt || true
+              git add urls_con_ean_verificado.json urls_verificadas.txt
+              git rebase --continue || git rebase --abort
+              git pull --no-rebase origin main
+            }
             git push origin main
           fi
