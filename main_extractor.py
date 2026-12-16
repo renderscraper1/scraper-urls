@@ -770,15 +770,24 @@ def main() -> None:
             total_candidatas_previas = int(data_prev.get("total_urls_candidatas_visitadas", 0))
             for u_item in data_prev.get("todas_las_urls_verificadas", []):
                 if u_item.get("url"):
-                    urls_previas_map[u_item["url"]] = u_item
+                    key = canonical_url_key(u_item["url"]) or u_item["url"]
+                    urls_previas_map[key] = u_item
             for t_item in data_prev.get("tiendas_agrupadas", []):
                 if t_item.get("dominio"):
                     tiendas_previas_map[t_item["dominio"]] = t_item
         except Exception as e:
             print(f"[Aviso] No se pudo leer {OUTPUT_JSON} previo ({e}), se creará desde cero.")
 
+    legacy_url_keys = set(urls_previas_map.keys())
     for item in urls_verificadas:
-        urls_previas_map[item["url"]] = item
+        key = canonical_url_key(item["url"]) or item["url"]
+        if key not in urls_previas_map:
+            urls_previas_map[key] = item
+        else:
+            existing = urls_previas_map[key]
+            old_eans = list(existing.get("eans_asociados") or [existing.get("ean_buscado", "")])
+            new_eans = list(item.get("eans_asociados") or [item.get("ean_buscado", "")])
+            existing["eans_asociados"] = list(dict.fromkeys([x for x in old_eans + new_eans if x]))
 
     todas_urls_combinadas = list(urls_previas_map.values())
 
@@ -863,22 +872,12 @@ def main() -> None:
                 if analisis_res:
                     info["analisis_gemini"] = analisis_res
                 else:
-                    info["analisis_gemini"] = {
-                        "es_tienda_real": False,
-                        "motivo_descarte": "Fallo o timeout en análisis Gemini",
-                        "estrategia_recomendada": "html_css",
-                        "campos_detectados": {},
-                        "urls_categorias_muestra": []
-                    }
+                    # UNKNOWN no equivale a NON_RETAIL; el próximo ciclo debe reintentar.
+                    info["analisis_gemini"] = {}
                 time.sleep(1.0)
             else:
-                info["analisis_gemini"] = {
-                    "es_tienda_real": False,
-                    "motivo_descarte": "Sin HTML disponible para análisis",
-                    "estrategia_recomendada": "html_css",
-                    "campos_detectados": {},
-                    "urls_categorias_muestra": []
-                }
+                # Falta de HTML es desconocido, no es evidencia de tienda falsa.
+                info["analisis_gemini"] = {}
 
     tiendas_ordenadas = []
     for raiz, info in por_tienda.items():
