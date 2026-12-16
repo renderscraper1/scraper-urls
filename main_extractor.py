@@ -719,24 +719,20 @@ def enviar_notificacion_telegram(
 # ==============================================================================
 def main() -> None:
     try:
-        cant = int(os.getenv("CANTIDAD_EANS", "40").strip())
+        cant = max(1, min(int(os.getenv("CANTIDAD_EANS", "40").strip()), 500))
     except ValueError:
         cant = 40
 
     try:
-        max_workers = int(os.getenv("VERIFICATION_WORKERS", "5").strip())
+        max_workers = max(1, min(int(os.getenv("VERIFICATION_WORKERS", "5").strip()), 10))
     except ValueError:
         max_workers = 5
 
     try:
-        pause_min = float(os.getenv("YAHOO_PAUSE_MIN", "3.0").strip())
+        pause_min = max(1.0, float(os.getenv("YAHOO_PAUSE_MIN", "3.0").strip()))
+        pause_max = max(pause_min, float(os.getenv("YAHOO_PAUSE_MAX", "6.0").strip()))
     except ValueError:
-        pause_min = 3.0
-
-    try:
-        pause_max = float(os.getenv("YAHOO_PAUSE_MAX", "6.0").strip())
-    except ValueError:
-        pause_max = 6.0
+        pause_min, pause_max = 3.0, 6.0
 
     respaldar_historico_una_vez()
     print(f"\n[0/3] Cargando URLs y estado persistente de EAN...")
@@ -778,6 +774,7 @@ def main() -> None:
         atomic_write_json("ean_processing_state.json", estado_eans)
         urls_raw, diag = buscar_urls_por_ean(sesion, item["ean"])
         estado_eans[item["ean"]]["search_ok"] = ("HTTP 200" in diag)
+        estado_eans[item["ean"]]["candidate_count"] = 0
         atomic_write_json("ean_processing_state.json", estado_eans)
         nuevas_en_paso = 0
         for u_raw in urls_raw:
@@ -792,6 +789,7 @@ def main() -> None:
                 nuevas_en_paso += 1
             else:
                 urls_candidatas[clave_url]["items"][item["ean"]] = item
+            estado_eans[item["ean"]]["candidate_count"] = int(estado_eans[item["ean"]].get("candidate_count", 0)) + 1
 
         print(
             f"      ({idx}/{len(muestra)}) [{item['cat1']}] {item['ean']} "
@@ -810,8 +808,8 @@ def main() -> None:
         }
         for fut in as_completed(futuros):
             res = fut.result()
-            if res["ean_presente_en_html"]:
-                final_key = canonical_url_key(res["url"])
+            if res.get("ean_presente_en_html"):
+                final_key = canonical_url_key(res.get("url", ""))
                 if final_key:
                     urls_verificadas.append(res)
 
@@ -847,7 +845,7 @@ def main() -> None:
             })
         else:
             current_status.update({
-                "status": "NO_RESULTS",
+                "status": "NO_VALID_PRODUCT_URL" if current_status.get("candidate_count", 0) else "NO_RESULTS",
                 "retry_at": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
                 "verified_at": datetime.now(timezone.utc).isoformat(),
             })
@@ -873,7 +871,9 @@ def main() -> None:
                 if t_item.get("dominio"):
                     tiendas_previas_map[t_item["dominio"]] = t_item
         except Exception as e:
-            print(f"[Aviso] No se pudo leer {OUTPUT_JSON} previo ({e}), se creará desde cero.")
+            raise RuntimeError(
+                f"No se pudo leer el histórico {OUTPUT_JSON}; se detiene para no sobrescribir datos: {e}"
+            ) from e
 
     legacy_url_keys = set(urls_previas_map.keys())
     for item in urls_verificadas:
