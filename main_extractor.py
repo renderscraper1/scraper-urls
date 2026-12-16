@@ -145,6 +145,23 @@ def cargar_urls_conocidas() -> Set[str]:
         except Exception as e:
             print(f"[Aviso] Error leyendo {OUTPUT_TXT}: {e}")
 
+    # Las URLs en revisión y las descartadas también son conocidas: no se vuelven a buscar
+    # en cada corrida. Las de revisión se reevalúan mediante su estado de tienda.
+    for filename in ("urls_en_revision.json", "urls_descartadas.json"):
+        if os.path.exists(filename):
+            try:
+                with open(filename, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                for item in (data.get("urls", []) if isinstance(data, dict) else []):
+                    url = str(item.get("url") or "").strip()
+                    if url:
+                        conocidas.add(url)
+                        key = canonical_url_key(url)
+                        if key:
+                            conocidas.add(key)
+            except (OSError, ValueError, TypeError) as e:
+                raise RuntimeError(f"Estado persistente inválido en {filename}: {e}") from e
+
     try:
         os.makedirs("/tmp", exist_ok=True)
         with open("/tmp/urls_ya_conocidas.txt", "w", encoding="utf-8") as f:
