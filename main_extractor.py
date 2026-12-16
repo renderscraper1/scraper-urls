@@ -552,10 +552,13 @@ def analizar_tienda_con_gemini(dominio_raiz: str, html_raw: str, ean: str) -> Di
     fragmentos = extraer_fragmentos_html(html_raw, ean)
 
     prompt = (
-        f"Analiza los siguientes fragmentos HTML extraídos de la tienda online '{dominio_raiz}' donde aparece el producto con EAN {ean}.\n"
+        f"Analiza el dominio '{dominio_raiz}' y los fragmentos HTML donde aparece el EAN {ean}.\n"
+        "Clasifica si vende productos directamente con catálogo propio, o si es comparador/agregador, directorio, "
+        "base de datos, sitio informativo o portal sin venta directa. No marques como no-tienda un sitio bloqueado, "
+        "con CAPTCHA, timeout o HTML insuficiente: en esos casos usa null.\n"
         f"Devuelve ÚNICAMENTE un objeto JSON válido con la siguiente estructura exacta:\n"
         "{\n"
-        '  "es_tienda_real": boolean,\n'
+        '  "es_tienda_real": boolean|null,\n'
         '  "motivo_descarte": string,\n'
         '  "estrategia_recomendada": "api_vtex" | "api_woocommerce" | "api_shopify" | "json_ld" | "next_data" | "html_css",\n'
         '  "campos_detectados": {\n'
