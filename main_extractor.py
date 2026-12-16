@@ -972,8 +972,9 @@ def main() -> None:
             g["ubicaciones_ean_detectadas"].add(ub)
         for m in t_prev.get("urls_muestra", []):
             u_m = m.get("url")
-            if u_m and u_m not in g["_urls_vistas"]:
-                g["_urls_vistas"].add(u_m)
+            u_m_key = canonical_url_key(u_m or "") or u_m
+            if u_m and u_m_key not in g["_urls_vistas"]:
+                g["_urls_vistas"].add(u_m_key)
                 g["urls_muestra"].append(m)
 
     # Mapear _html_raw y ean por URL verificada para análisis de Gemini
@@ -988,8 +989,9 @@ def main() -> None:
             grupo["plataforma"] = item["plataforma"]
         for ub in item["ubicacion_ean"]:
             grupo["ubicaciones_ean_detectadas"].add(ub)
-        if item["url"] not in grupo["_urls_vistas"]:
-            grupo["_urls_vistas"].add(item["url"])
+        item_url_key = canonical_url_key(item["url"]) or item["url"]
+        if item_url_key not in grupo["_urls_vistas"]:
+            grupo["_urls_vistas"].add(item_url_key)
             grupo["urls_muestra"].append({
                 "url": item["url"],
                 "ean": item["ean_buscado"],
@@ -1175,8 +1177,9 @@ def main() -> None:
                 group["analisis_gemini"] = cached.get("analysis") or group.get("analisis_gemini", {})
                 group["clasificacion_tienda"] = "RETAIL"
                 sample_url = promoted.get("url", "")
-                if sample_url not in group["_urls_vistas"]:
-                    group["_urls_vistas"].add(sample_url)
+                sample_url_key = canonical_url_key(sample_url) or sample_url
+                if sample_url_key not in group["_urls_vistas"]:
+                    group["_urls_vistas"].add(sample_url_key)
                     group["urls_muestra"].append({
                         "url": sample_url,
                         "ean": promoted.get("ean_buscado", ""),
