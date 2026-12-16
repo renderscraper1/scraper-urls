@@ -54,6 +54,15 @@ class ProductEvidenceTests(unittest.TestCase):
         result = product_ean_evidence(page, EAN, "https://shop.com.ar/search?q=ean")
         self.assertFalse(result["valid"])
 
+    def test_single_product_inside_itemlist_is_rejected(self):
+        page = f"""
+        <html><script type="application/ld+json">
+        {{"@type":"ItemList","itemListElement":[{{"@type":"Product","gtin13":"{EAN}"}}]}}
+        </script><body>Producto {EAN} $ 100 <button>Agregar al carrito</button></body></html>
+        """
+        result = product_ean_evidence(page, EAN, "https://shop.com.ar/productos/categoria")
+        self.assertFalse(result["valid"])
+
     def test_product_path_requires_product_marker_and_price(self):
         page = f"""
         <html><head><meta property="og:type" content="product"></head>
