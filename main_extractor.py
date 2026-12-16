@@ -882,6 +882,10 @@ def main() -> None:
         if cached_status in {"RETAIL", "NON_RETAIL"}:
             info["analisis_gemini"] = cached.get("analysis") or info.get("analisis_gemini") or {}
             continue
+        retry_at = str(cached.get("retry_at") or "") if isinstance(cached, dict) else ""
+        if retry_at and retry_at > datetime.now(timezone.utc).isoformat():
+            info["analisis_gemini"] = cached.get("analysis") or info.get("analisis_gemini") or {}
+            continue
         if not info.get("analisis_gemini") or classify_store_analysis(info.get("analisis_gemini")) == "UNKNOWN":
             # Buscar una URL muestra con html_raw disponible
             html_raw_snippet = ""
@@ -933,6 +937,7 @@ def main() -> None:
             "analysis": analysis,
             "reason": analysis.get("motivo_descarte", "") if isinstance(analysis, dict) else "",
             "updated_at": datetime.now(timezone.utc).isoformat(),
+            "retry_at": (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat() if status == "UNKNOWN" else None,
         }
 
     review_data = {}
