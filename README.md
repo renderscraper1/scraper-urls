@@ -43,6 +43,7 @@ Los estados persistentes se guardan en el repositorio consumidor \`scraper-norma
 | \`VERIFICATION_WORKERS\` | Verificaciones paralelas (máximo 10) | 5 |
 | \`YAHOO_PAUSE_MIN\` | Pausa mínima entre búsquedas | 3.0 s |
 | \`YAHOO_PAUSE_MAX\` | Pausa máxima entre búsquedas | 6.0 s |
+| `GEMINI_MAX_STORES_PER_RUN` | Máximo de dominios a clasificar por corrida (1–50) | 20 |
 
 ## Ejecución y pruebas
 
