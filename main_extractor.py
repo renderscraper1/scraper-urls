@@ -950,7 +950,8 @@ def main() -> None:
         if retry_at and retry_at > datetime.now(timezone.utc).isoformat():
             info["analisis_gemini"] = cached.get("analysis") or info.get("analisis_gemini") or {}
             continue
-        if not info.get("analisis_gemini") or classify_store_analysis(info.get("analisis_gemini")) == "UNKNOWN":
+        retry_due = bool(retry_at) and retry_at <= datetime.now(timezone.utc).isoformat()
+        if not info.get("analisis_gemini") or (cached_status == "UNKNOWN" and retry_due):
             # Buscar una URL muestra con html_raw disponible
             html_raw_snippet = ""
             ean_usado = ""
@@ -966,11 +967,15 @@ def main() -> None:
                 u_ejemplo = info["urls_muestra"][0]["url"]
                 ean_usado = info["urls_muestra"][0]["ean"]
                 try:
-                    resp_ex = requests.get(u_ejemplo, headers=HEADERS_HTTP, timeout=12)
-                    if resp_ex.status_code == 200:
-                        html_raw_snippet = resp_ex.text
-                except Exception:
-                    pass
+                    resp_ex = get_con_redirecciones_seguras(u_ejemplo)
+                    if resp_ex is not None:
+                        try:
+                            if resp_ex.status_code == 200:
+                                html_raw_snippet = resp_ex.text[:2_000_000]
+                        finally:
+                            resp_ex.close()
+                except requests.RequestException as exc:
+                    print(f"[Gemini] No se pudo recuperar HTML de {raiz}: {type(exc).__name__}")
 
             if html_raw_snippet and ean_usado:
                 print(f"[Gemini] Ejecutando análisis para tienda nueva: {raiz}")
