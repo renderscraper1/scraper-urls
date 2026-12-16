@@ -161,7 +161,7 @@ def cargar_urls_conocidas() -> Set[str]:
 # 1. SELECCIÓN DE EANS DESDE SUPABASE (CATALOGO_COMPLETO Y PRODUCTOS_VALIDOS)
 # ==============================================================================
 def validar_ean13(ean: str) -> bool:
-    digits = re.sub(r"\\D", "", str(ean or ""))
+    digits = re.sub(r"\D", "", str(ean or ""))
     if len(digits) != 13:
         return False
     checksum = (10 - sum(int(digits[i]) * (1 if i % 2 == 0 else 3) for i in range(12)) % 10) % 10
