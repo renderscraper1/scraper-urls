@@ -944,58 +944,71 @@ def main() -> None:
                 "tiene_precio_visible": item["tiene_precio_visible"],
             })
 
-    # Ejecutar análisis con Gemini (solo 1 vez por dominio raíz nuevo que aún no tenga campo "analisis_gemini")
-    print("\n[Gemini] Verificando análisis de tiendas con Gemini...")
-    for raiz, info in por_tienda.items():
+    # Limitar consultas Gemini para que la migración histórica no exceda cuota o timeout.
+    try:
+        gemini_max = max(1, min(int(os.getenv("GEMINI_MAX_STORES_PER_RUN", "20")), 50))
+    except ValueError:
+        gemini_max = 20
+    gemini_used = 0
+    domains_discovered_this_run = {item.get("dominio_raiz") for item in urls_verificadas}
+
+    print(f"\n[Gemini] Analizando hasta {gemini_max} dominios por corrida...")
+    ordered_stores = sorted(
+        por_tienda.items(),
+        key=lambda pair: (pair[0] not in domains_discovered_this_run, pair[0]),
+    )
+    for raiz, info in ordered_stores:
         cached = store_state_persisted.get(raiz, {})
         cached_status = cached.get("status") if isinstance(cached, dict) else None
         if cached_status in {"RETAIL", "NON_RETAIL"}:
             info["analisis_gemini"] = cached.get("analysis") or info.get("analisis_gemini") or {}
             continue
         retry_at = str(cached.get("retry_at") or "") if isinstance(cached, dict) else ""
-        if retry_at and retry_at > datetime.now(timezone.utc).isoformat():
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if retry_at and retry_at > now_iso:
             info["analisis_gemini"] = cached.get("analysis") or info.get("analisis_gemini") or {}
             continue
-        retry_due = bool(retry_at) and retry_at <= datetime.now(timezone.utc).isoformat()
-        if not info.get("analisis_gemini") or (cached_status == "UNKNOWN" and retry_due):
-            # Buscar una URL muestra con html_raw disponible
-            html_raw_snippet = ""
-            ean_usado = ""
-            for m in info["urls_muestra"]:
-                u = m["url"]
-                if u in html_raw_por_url and html_raw_por_url[u]:
-                    html_raw_snippet = html_raw_por_url[u]
-                    ean_usado = ean_por_url.get(u, m.get("ean", ""))
-                    break
-            
-            # Si no está en memoria pero está en urls_muestra, intentar fetch rápido
-            if not html_raw_snippet and info["urls_muestra"]:
-                u_ejemplo = info["urls_muestra"][0]["url"]
-                ean_usado = info["urls_muestra"][0]["ean"]
-                try:
-                    resp_ex = get_con_redirecciones_seguras(u_ejemplo)
-                    if resp_ex is not None:
-                        try:
-                            if resp_ex.status_code == 200:
-                                html_raw_snippet = resp_ex.text[:2_000_000]
-                        finally:
-                            resp_ex.close()
-                except requests.RequestException as exc:
-                    print(f"[Gemini] No se pudo recuperar HTML de {raiz}: {type(exc).__name__}")
+        retry_due = bool(retry_at) and retry_at <= now_iso
+        needs_analysis = not info.get("analisis_gemini") or (cached_status == "UNKNOWN" and retry_due)
+        if not needs_analysis:
+            continue
+        if gemini_used >= gemini_max:
+            # La clasificación queda UNKNOWN y se intentará en una próxima corrida.
+            info["analisis_gemini"] = cached.get("analysis") or info.get("analisis_gemini") or {}
+            continue
+        gemini_used += 1
 
-            if html_raw_snippet and ean_usado:
-                print(f"[Gemini] Ejecutando análisis para tienda nueva: {raiz}")
-                analisis_res = analizar_tienda_con_gemini(raiz, html_raw_snippet, ean_usado)
-                if analisis_res:
-                    info["analisis_gemini"] = analisis_res
-                else:
-                    # UNKNOWN no equivale a NON_RETAIL; el próximo ciclo debe reintentar.
-                    info["analisis_gemini"] = {}
-                time.sleep(1.0)
-            else:
-                # Falta de HTML es desconocido, no es evidencia de tienda falsa.
-                info["analisis_gemini"] = {}
+        html_raw_snippet = ""
+        ean_usado = ""
+        for sample in info["urls_muestra"]:
+            sample_url = sample["url"]
+            if sample_url in html_raw_por_url and html_raw_por_url[sample_url]:
+                html_raw_snippet = html_raw_por_url[sample_url][:2_000_000]
+                ean_usado = ean_por_url.get(sample_url, sample.get("ean", ""))
+                break
 
+        # Recuperación segura del HTML si no está disponible en memoria.
+        if not html_raw_snippet and info["urls_muestra"]:
+            sample = info["urls_muestra"][0]
+            ean_usado = sample.get("ean", "")
+            try:
+                sample_response = get_con_redirecciones_seguras(sample["url"])
+                if sample_response is not None:
+                    try:
+                        if sample_response.status_code == 200:
+                            html_raw_snippet = sample_response.text[:2_000_000]
+                    finally:
+                        sample_response.close()
+            except requests.RequestException as exc:
+                print(f"[Gemini] No se pudo recuperar HTML de {raiz}: {type(exc).__name__}")
+
+        if html_raw_snippet and ean_usado:
+            print(f"[Gemini] Analizando {raiz} ({gemini_used}/{gemini_max})...")
+            analysis = analizar_tienda_con_gemini(raiz, html_raw_snippet, ean_usado)
+            info["analisis_gemini"] = analysis if analysis else {}
+            time.sleep(1.0)
+        else:
+            info["analisis_gemini"] = {}
     # No comerciales se excluyen; errores o falta de HTML quedan como UNKNOWN.
     clasificaciones = {}
     store_state = dict(store_state_persisted)
@@ -1052,6 +1065,11 @@ def main() -> None:
         status = str(cached.get("status") or "UNKNOWN").upper()
         retry_at = str(cached.get("retry_at") or "")
         if status == "UNKNOWN" and (not retry_at or retry_at <= datetime.now(timezone.utc).isoformat()):
+            if gemini_used >= gemini_max:
+                cached["retry_at"] = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()
+                store_state[review_domain] = cached
+                continue
+            gemini_used += 1
             sample_html = ""
             sample_ean = ""
             for sample_record in [entry[1] for entry in review_items[:5]]:
