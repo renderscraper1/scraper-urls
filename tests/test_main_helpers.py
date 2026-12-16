@@ -64,10 +64,21 @@ class MainUrlHelperTests(unittest.TestCase):
         self.assertFalse(host_publico_para_fetch("127.0.0.1"))
         self.assertFalse(host_publico_para_fetch("localhost"))
         self.assertFalse(host_publico_para_fetch("10.0.0.10"))
-        self.assertTrue(host_publico_para_fetch("shop.com.ar"))
 
+    @patch("main_extractor.socket.getaddrinfo")
+    def test_public_dns_resolution_is_allowed(self, mock_dns):
+        mock_dns.return_value = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        self.assertTrue(host_publico_para_fetch("shop.example"))
+
+    @patch("main_extractor.socket.getaddrinfo")
+    def test_private_dns_resolution_is_blocked(self, mock_dns):
+        mock_dns.return_value = [(2, 1, 6, "", ("10.0.0.10", 443))]
+        self.assertFalse(host_publico_para_fetch("evil.example"))
+
+    @patch("main_extractor.socket.getaddrinfo")
     @patch("main_extractor.requests.get")
-    def test_redirect_to_private_ip_is_blocked(self, mock_get):
+    def test_redirect_to_private_ip_is_blocked(self, mock_get, mock_dns):
+        mock_dns.return_value = [(2, 1, 6, "", ("93.184.216.34", 443))]
         response = Mock()
         response.status_code = 302
         response.headers = {"Location": "http://127.0.0.1/admin"}
