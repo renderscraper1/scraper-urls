@@ -659,15 +659,24 @@ def main() -> None:
     print(f"\n[2/3] Buscando {len(muestra)} EANs exactos en la web...")
     for idx, item in enumerate(muestra, 1):
         urls_raw, diag = buscar_urls_por_ean(sesion, item["ean"])
+        estado_eans[item["ean"]] = {
+            "status": "SEARCHING",
+            "producto": item.get("nombre", ""),
+            "marca": item.get("marca", ""),
+            "last_attempt": datetime.now(timezone.utc).isoformat(),
+            "retry_at": None,
+        }
+        atomic_write_json("ean_processing_state.json", estado_eans)
         nuevas_en_paso = 0
         for u_raw in urls_raw:
             u_limpia = limpiar_url(u_raw)
             if not u_limpia or not es_url_candidata_valida(u_limpia, ya_conocidos):
                 continue
-            if u_limpia in urls_conocidas:
+            clave_url = canonical_url_key(u_limpia)
+            if not clave_url or clave_url in urls_conocidas:
                 continue
-            if u_limpia not in urls_candidatas:
-                urls_candidatas[u_limpia] = item
+            if clave_url not in urls_candidatas:
+                urls_candidatas[clave_url] = {"url": u_limpia, "item": item}
                 nuevas_en_paso += 1
 
         print(
@@ -682,13 +691,35 @@ def main() -> None:
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futuros = {
-            pool.submit(verificar_url_con_ean, url, item, ya_conocidos): url
-            for url, item in urls_candidatas.items()
+            pool.submit(verificar_url_con_ean, candidate["url"], candidate["item"], ya_conocidos): candidate["url"]
+            for candidate in urls_candidatas.values()
         }
         for fut in as_completed(futuros):
             res = fut.result()
             if res["ean_presente_en_html"]:
-                urls_verificadas.append(res)
+                final_key = canonical_url_key(res["url"])
+                if final_key and final_key not in urls_conocidas:
+                    urls_verificadas.append(res)
+
+    # Persistir el resultado de cada EAN: éxito definitivo, sin resultados con reintento,
+    # o fallo transitorio. Un SEARCHING abandonado se vuelve elegible al siguiente ciclo.
+    eans_verificados = {u.get("ean_buscado") for u in urls_verificadas}
+    for item in muestra:
+        ean = item["ean"]
+        diag_status = next(
+            (line for line in []), ""
+        )
+        current_status = estado_eans.get(ean, {})
+        if ean in eans_verificados:
+            current_status.update({"status": "PROCESSED", "retry_at": None, "verified_at": datetime.now(timezone.utc).isoformat()})
+        else:
+            current_status.update({
+                "status": "NO_RESULTS",
+                "retry_at": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
+                "verified_at": datetime.now(timezone.utc).isoformat(),
+            })
+        estado_eans[ean] = current_status
+    atomic_write_json("ean_processing_state.json", estado_eans)
 
     tiendas_previas_map: Dict[str, Dict[str, Any]] = {}
     urls_previas_map: Dict[str, Dict[str, Any]] = {}
