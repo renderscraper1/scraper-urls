@@ -31,6 +31,14 @@ def _digits(value: Any) -> str:
     return re.sub(r"\D", "", str(value or ""))
 
 
+def is_valid_ean13(value: Any) -> bool:
+    digits = _digits(value)
+    if len(digits) != 13:
+        return False
+    checksum = (10 - sum(int(digits[i]) * (1 if i % 2 == 0 else 3) for i in range(12)) % 10) % 10
+    return checksum == int(digits[-1])
+
+
 def canonical_url_key(url: str) -> str:
     """Canonical comparison key; preserves functional query parameters."""
     try:
