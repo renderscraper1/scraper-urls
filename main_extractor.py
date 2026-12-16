@@ -8,7 +8,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote_plus, unquote, urlparse, parse_qsl, urlencode, urlunparse
 
 import requests
@@ -152,77 +152,77 @@ def cargar_urls_conocidas() -> Set[str]:
 # ==============================================================================
 # 1. SELECCIÓN DE EANS DESDE SUPABASE (CATALOGO_COMPLETO Y PRODUCTOS_VALIDOS)
 # ==============================================================================
-def obtener_eans_muestra(cantidad: int = 40) -> Tuple[List[Dict[str, str]], Set[str]]:
+def validar_ean13(ean: str) -> bool:
+    digits = re.sub(r"\\D", "", str(ean or ""))
+    if len(digits) != 13:
+        return False
+    checksum = (10 - sum(int(digits[i]) * (1 if i % 2 == 0 else 3) for i in range(12)) % 10) % 10
+    return checksum == int(digits[-1])
+
+
+def obtener_eans_muestra(
+    cantidad: int = 40,
+    estado_eans: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, str]], Set[str]]:
     sb = obtener_cliente_supabase()
     if not sb:
         raise RuntimeError("No se encontró SUPABASE_URL o SUPABASE_KEY en el entorno.")
 
     print("[Supabase] Obteniendo store_urls existentes desde 'productos_validos'...")
     stores_existentes: Set[str] = set()
-    try:
-        offset = 0
-        limit = 1000
-        while True:
-            resp = sb.table("productos_validos").select("store_url").range(offset, offset + limit - 1).execute()
-            rows = resp.data or []
-            if not rows:
-                break
-            for r in rows:
-                s_url = r.get("store_url")
-                if s_url:
-                    dom = extraer_dominio(s_url)
-                    raiz = dominio_raiz(dom)
-                    if raiz:
-                        stores_existentes.add(raiz)
-            if len(rows) < limit:
-                break
-            offset += limit
-    except Exception as e:
-        print(f"[Supabase Aviso] Error obteniendo productos_validos: {e}")
+    offset = 0
+    limit = 1000
+    while True:
+        resp = sb.table("productos_validos").select("store_url").range(offset, offset + limit - 1).execute()
+        rows = resp.data or []
+        for row in rows:
+            store_url = row.get("store_url")
+            if store_url:
+                root = dominio_raiz(extraer_dominio(store_url))
+                if root:
+                    stores_existentes.add(root)
+        if len(rows) < limit:
+            break
+        offset += len(rows)
 
-    print("[Supabase] Obteniendo EANs de 13 dígitos desde 'catalogo_completo' (todos los rubros)...")
+    print("[Supabase] Obteniendo EANs de 13 dígitos desde 'catalogo_completo'...")
     pool: List[Dict[str, str]] = []
     seen_eans: Set[str] = set()
-    try:
-        offset = 0
-        limit = 1000
-        fetched_total = 0
-        while fetched_total < 50000:
-            resp = sb.table("catalogo_completo").select("ean, nombre, marca, cat1, cat2").range(offset, offset + limit - 1).execute()
-            rows = resp.data or []
-            if not rows:
-                break
-            for r in rows:
-                ean = str(r.get("ean") or "").strip()
-                if len(ean) != 13 or ean in seen_eans:
-                    continue
-                marca = str(r.get("marca") or "").strip()
-                if not marca:
-                    continue
-                marca_up = marca.upper()
-                if any(mp in marca_up for mp in MARCAS_PROPIAS_EXCLUIR):
-                    continue
-                nombre = str(r.get("nombre") or "").strip()
-                cat1 = str(r.get("cat1") or "").strip()
-                cat2 = str(r.get("cat2") or "").strip()
-
-                seen_eans.add(ean)
-                pool.append({
-                    "ean": ean,
-                    "nombre": nombre,
-                    "marca": marca,
-                    "cat1": cat1,
-                    "rubro": f"{cat1} > {cat2}" if cat1 and cat2 else (cat1 or cat2 or "General"),
-                })
-            if len(rows) < limit:
-                break
-            offset += limit
-            fetched_total += len(rows)
-    except Exception as e:
-        print(f"[Supabase Error] Error consultando catalogo_completo: {e}")
-
+    offset = 0
+    limit = 1000
+    fetched_total = 0
+    estado_eans = estado_eans or {}
+    while fetched_total < 100000:
+        resp = sb.table("catalogo_completo").select("ean, nombre, marca, cat1, cat2").range(offset, offset + limit - 1).execute()
+        rows = resp.data or []
+        if not rows:
+            break
+        for row in rows:
+            ean = re.sub(r"\\D", "", str(row.get("ean") or ""))
+            if not validar_ean13(ean) or ean in seen_eans:
+                continue
+            marca = str(row.get("marca") or "").strip()
+            if not marca or any(mp in marca.upper() for mp in MARCAS_PROPIAS_EXCLUIR):
+                continue
+            if not should_process_ean(estado_eans.get(ean), datetime.now(timezone.utc).isoformat()):
+                continue
+            nombre = str(row.get("nombre") or "").strip()
+            cat1 = str(row.get("cat1") or "").strip()
+            cat2 = str(row.get("cat2") or "").strip()
+            seen_eans.add(ean)
+            pool.append({
+                "ean": ean,
+                "nombre": nombre,
+                "marca": marca,
+                "cat1": cat1,
+                "rubro": f"{cat1} > {cat2}" if cat1 and cat2 else (cat1 or cat2 or "General"),
+            })
+        fetched_total += len(rows)
+        offset += len(rows)
+        if len(rows) < limit:
+            break
     random.shuffle(pool)
-    print(f"[Supabase] Se obtuvieron {len(pool)} EANs candidatos válidos.")
+    print(f"[Supabase] {len(pool)} EANs nuevos o con reintento vencido; {len(stores_existentes)} dominios existentes.")
     return pool[:cantidad], stores_existentes
 
 
@@ -640,11 +640,17 @@ def main() -> None:
     except ValueError:
         pause_max = 6.0
 
-    print(f"\n[0/3] Cargando URLs ya conocidas de {OUTPUT_JSON} y {OUTPUT_TXT}...")
+    print(f"\n[0/3] Cargando URLs y estado persistente de EAN...")
     urls_conocidas = cargar_urls_conocidas()
+    estado_eans = {}
+    if os.path.exists("ean_processing_state.json"):
+        with open("ean_processing_state.json", "r", encoding="utf-8") as f:
+            estado_eans = json.load(f)
+    if not isinstance(estado_eans, dict):
+        raise RuntimeError("ean_processing_state.json tiene formato inválido; se detiene sin sobrescribir.")
 
-    print(f"\n[1/3] Seleccionando {cant} EANs desde Supabase...")
-    muestra, ya_conocidos = obtener_eans_muestra(cantidad=cant)
+    print(f"\n[1/3] Seleccionando {cant} EANs pendientes desde Supabase...")
+    muestra, ya_conocidos = obtener_eans_muestra(cantidad=cant, estado_eans=estado_eans)
     print(f"      Cadenas ya scrapeadas en productos_validos (omitidas): {len(ya_conocidos)} dominios")
 
     urls_candidatas: Dict[str, Dict[str, str]] = {}
