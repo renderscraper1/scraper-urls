@@ -1,5 +1,9 @@
 name: Extractor de URLs por EAN (Supabase)
 
+concurrency:
+  group: extractor-urls-production
+  cancel-in-progress: false
+
 on:
   workflow_dispatch:
     inputs:
@@ -23,6 +27,11 @@ on:
         required: false
         default: "6.0"
         type: string
+      gemini_max_stores_per_run:
+        description: "Máximo de dominios a clasificar con Gemini por ejecución"
+        required: false
+        default: "20"
+        type: string
   schedule:
     - cron: "0 4 * * *"
 
@@ -44,6 +53,11 @@ jobs:
       - name: Instalar dependencias
         run: pip install -r requirements.txt
 
+      - name: Validar sintaxis y pruebas unitarias
+        run: |
+          python -m py_compile main_extractor.py extractor_core.py
+          python -m unittest discover -s tests -v
+
       - name: Clonar repositorio objetivo (scraper-normalizador-cloud-test)
         run: |
           git clone https://x-access-token:${{ secrets.TARGET_REPO_TOKEN }}@github.com/nehuenaguirre1997-blip/scraper-normalizador-cloud-test.git target_repo
@@ -51,6 +65,7 @@ jobs:
       - name: Copiar scripts de extracción al repositorio objetivo
         run: |
           cp main_extractor.py target_repo/
+          cp extractor_core.py target_repo/
           cp requirements.txt target_repo/
 
       - name: Ejecutar Extractor de URLs
@@ -64,6 +79,7 @@ jobs:
           YAHOO_PAUSE_MIN: ${{ github.event.inputs.yahoo_pause_min || secrets.YAHOO_PAUSE_MIN || '3.0' }}
           YAHOO_PAUSE_MAX: ${{ github.event.inputs.yahoo_pause_max || secrets.YAHOO_PAUSE_MAX || '6.0' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MAX_STORES_PER_RUN: ${{ github.event.inputs.gemini_max_stores_per_run || secrets.GEMINI_MAX_STORES_PER_RUN || '20' }}
         run: |
           cd target_repo
           pip install -r requirements.txt
@@ -76,22 +92,34 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
           # Limpiar los archivos temporales copiados del repo extractor para no bloquear rebase
-          rm -f main_extractor.py
+          rm -f main_extractor.py extractor_core.py
           git checkout -- requirements.txt
 
-          git add urls_con_ean_verificado.json urls_verificadas.txt || true
-          if git diff --staged --quiet; then
-            echo "No hay cambios nuevos en las URLs verificadas."
-          else
-            git commit -m "chore: actualizar URLs verificadas por EAN automáticamente"
-            for i in 1 2 3; do
-              if git pull --rebase origin main; then
-                git push origin main && break
-              else
-                git checkout --ours urls_con_ean_verificado.json urls_verificadas.txt || true
-                git add urls_con_ean_verificado.json urls_verificadas.txt
-                git rebase --continue || git rebase --abort
-              fi
-              sleep 2
-            done
+          git add urls_con_ean_verificado.json urls_verificadas.txt \
+            ean_processing_state.json store_classification_state.json \
+            urls_en_revision.json urls_descartadas.json backups/ || true
+
+          if git diff --cached --quiet; then
+            echo "No hay cambios nuevos para publicar."
+            exit 0
           fi
+
+          git commit -m "chore: actualizar URLs y estado persistente del extractor"
+
+          # Rebase sin descartar cambios: un conflicto debe fallar explícitamente.
+          for attempt in 1 2 3; do
+            git fetch origin main
+            if ! git rebase origin/main; then
+              git rebase --abort
+              echo "Conflicto al sincronizar el histórico. No se descartaron cambios." >&2
+              exit 1
+            fi
+            if git push origin HEAD:main; then
+              echo "Resultados publicados correctamente."
+              exit 0
+            fi
+            sleep 3
+          done
+
+          echo "No se pudo publicar después de tres intentos." >&2
+          exit 1

@@ -1,20 +1,26 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import os
 import random
+import shutil
+import socket
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Set, Tuple
-from urllib.parse import quote_plus, unquote, urlparse
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import quote_plus, unquote, urlparse, parse_qsl, urlencode, urlunparse, urljoin
 
 import requests
 from google import genai
 from google.genai import types
 from supabase import Client, create_client
+
+from extractor_core import canonical_url_key, classify_store_analysis, is_valid_ean13, merge_url_record, product_ean_evidence, root_domain, should_process_ean
 
 OUTPUT_JSON = "urls_con_ean_verificado.json"
 OUTPUT_TXT = "urls_verificadas.txt"
@@ -42,6 +48,7 @@ DOMINIOS_IGNORAR = {
     "amazon.com", "ebay.com", "pinterest.com", "preciosclaros.gob.ar",
     "argentina.gob.ar", "vtex.com", "whatsapp.com", "twitter.com", "x.com",
     "linkedin.com", "apple.com", "tiendanube.com", "mitiendanube.com",
+    "barcode-list.com", "digit-eyes.com", "upcitemdb.com", "go-upc.com",
 }
 
 EXTENSIONES_IGNORAR = (".pdf", ".jpg", ".jpeg", ".png", ".webp", ".xml", ".xls", ".xlsx", ".csv")
@@ -64,33 +71,39 @@ def limpiar_netloc(netloc: str) -> str:
 
 def extraer_dominio(url: str) -> str:
     try:
-        return limpiar_netloc(urlparse(url.strip()).netloc)
-    except Exception:
+        parsed = urlparse(url.strip())
+        return (parsed.hostname or "").lower().rstrip(".")
+    except (TypeError, ValueError):
         return ""
 
 
 def dominio_raiz(netloc: str) -> str:
-    limpio = limpiar_netloc(netloc).removeprefix("www.")
-    partes = limpio.split(".")
-    if len(partes) >= 3 and partes[-2] in {"com", "net", "org", "gob", "edu"}:
-        return ".".join(partes[-3:])
-    if len(partes) >= 2:
-        return ".".join(partes[-2:])
-    return limpio
+    """Agrupa subdominios respetando sufijos públicos multilabel frecuentes."""
+    return root_domain(limpiar_netloc(netloc))
 
 
 def limpiar_url(url: str) -> str:
-    """Elimina fragmentos # y parámetros de tracking innecesarios conservando la ruta real."""
-    parsed = urlparse(url.strip())
-    if not parsed.scheme.startswith("http") or not parsed.netloc:
+    """Elimina tracking sin perder parámetros funcionales del producto."""
+    try:
+        parsed = urlparse(url.strip())
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            return ""
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host:
+            return ""
+        netloc = f"[{host}]" if ":" in host else host
+        port = parsed.port
+        if port and not ((parsed.scheme.lower() == "https" and port == 443) or (parsed.scheme.lower() == "http" and port == 80)):
+            netloc += f":{port}"
+        tracking = {"gclid", "dclid", "fbclid", "gbraid", "wbraid", "msclkid", "srsltid", "yclid", "mc_cid", "mc_eid", "_ga", "_gl"}
+        pairs = [
+            (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if not k.lower().startswith("utm_") and k.lower() not in tracking
+        ]
+        pairs.sort(key=lambda item: (item[0].lower(), item[1]))
+        return urlunparse((parsed.scheme.lower(), netloc, parsed.path or "/", "", urlencode(pairs, doseq=True), ""))
+    except (TypeError, ValueError):
         return ""
-    netloc = limpiar_netloc(parsed.netloc)
-    ruta = parsed.path or "/"
-    if parsed.query and not any(
-        k in parsed.query.lower() for k in ("utm_", "gclid=", "fbclid=", "srsltid=")
-    ):
-        return f"{parsed.scheme}://{netloc}{ruta}?{parsed.query}"
-    return f"{parsed.scheme}://{netloc}{ruta}"
 
 
 def es_url_candidata_valida(url: str, excluir_raices: Set[str]) -> bool:
@@ -100,12 +113,51 @@ def es_url_candidata_valida(url: str, excluir_raices: Set[str]) -> bool:
     raiz = dominio_raiz(dom)
     if raiz in excluir_raices or raiz in DOMINIOS_IGNORAR:
         return False
-    if not (raiz.endswith(".ar") or raiz.endswith(".com")):
+    if not raiz.endswith((".ar", ".com", ".net", ".org", ".co.uk", ".com.au")):
         return False
     path_lower = urlparse(url).path.lower()
     if path_lower in ("", "/") or path_lower.endswith(EXTENSIONES_IGNORAR):
         return False
     return True
+
+
+def cargar_relaciones_ean_conocidas() -> Tuple[Dict[str, Set[str]], Set[str]]:
+    """Indexa EANs por URL canónica y separa las URLs definitivamente descartadas."""
+    eans_por_url: Dict[str, Set[str]] = defaultdict(set)
+    urls_rechazadas: Set[str] = set()
+
+    for filename in (OUTPUT_JSON, "urls_en_revision.json"):
+        if not os.path.exists(filename):
+            continue
+        with open(filename, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        records = (
+            data.get("todas_las_urls_verificadas", [])
+            if filename == OUTPUT_JSON
+            else (data.get("urls", []) if isinstance(data, dict) else [])
+        )
+        for item in records:
+            key = canonical_url_key(str(item.get("url") or ""))
+            if not key:
+                continue
+            eans = item.get("eans_asociados") or [item.get("ean_buscado") or item.get("ean") or ""]
+            for ean in eans:
+                if ean:
+                    eans_por_url[key].add(str(ean))
+            for relation in item.get("relaciones_ean") or []:
+                if isinstance(relation, dict) and relation.get("ean"):
+                    eans_por_url[key].add(str(relation["ean"]))
+
+    if os.path.exists("urls_descartadas.json"):
+        with open("urls_descartadas.json", "r", encoding="utf-8") as f:
+            data = json.load(f)
+        records = data.get("urls", []) if isinstance(data, dict) else []
+        for item in records:
+            key = canonical_url_key(str(item.get("url") or ""))
+            if key:
+                urls_rechazadas.add(key)
+
+    return eans_por_url, urls_rechazadas
 
 
 def cargar_urls_conocidas() -> Set[str]:
@@ -117,7 +169,11 @@ def cargar_urls_conocidas() -> Set[str]:
                 for u_item in data.get("todas_las_urls_verificadas", []):
                     u = u_item.get("url")
                     if u:
-                        conocidas.add(u.strip())
+                        known_url = u.strip()
+                        conocidas.add(known_url)
+                        key = canonical_url_key(known_url)
+                        if key:
+                            conocidas.add(key)
         except Exception as e:
             print(f"[Aviso] Error leyendo {OUTPUT_JSON}: {e}")
 
@@ -128,8 +184,28 @@ def cargar_urls_conocidas() -> Set[str]:
                     u = line.strip()
                     if u:
                         conocidas.add(u)
+                        key = canonical_url_key(u)
+                        if key:
+                            conocidas.add(key)
         except Exception as e:
             print(f"[Aviso] Error leyendo {OUTPUT_TXT}: {e}")
+
+    # Las URLs en revisión y las descartadas también son conocidas: no se vuelven a buscar
+    # en cada corrida. Las de revisión se reevalúan mediante su estado de tienda.
+    for filename in ("urls_en_revision.json", "urls_descartadas.json"):
+        if os.path.exists(filename):
+            try:
+                with open(filename, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                for item in (data.get("urls", []) if isinstance(data, dict) else []):
+                    url = str(item.get("url") or "").strip()
+                    if url:
+                        conocidas.add(url)
+                        key = canonical_url_key(url)
+                        if key:
+                            conocidas.add(key)
+            except (OSError, ValueError, TypeError) as e:
+                raise RuntimeError(f"Estado persistente inválido en {filename}: {e}") from e
 
     try:
         os.makedirs("/tmp", exist_ok=True)
@@ -146,77 +222,70 @@ def cargar_urls_conocidas() -> Set[str]:
 # ==============================================================================
 # 1. SELECCIÓN DE EANS DESDE SUPABASE (CATALOGO_COMPLETO Y PRODUCTOS_VALIDOS)
 # ==============================================================================
-def obtener_eans_muestra(cantidad: int = 40) -> Tuple[List[Dict[str, str]], Set[str]]:
+def obtener_eans_muestra(
+    cantidad: int = 40,
+    estado_eans: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, str]], Set[str]]:
     sb = obtener_cliente_supabase()
     if not sb:
         raise RuntimeError("No se encontró SUPABASE_URL o SUPABASE_KEY en el entorno.")
 
     print("[Supabase] Obteniendo store_urls existentes desde 'productos_validos'...")
     stores_existentes: Set[str] = set()
-    try:
-        offset = 0
-        limit = 1000
-        while True:
-            resp = sb.table("productos_validos").select("store_url").range(offset, offset + limit - 1).execute()
-            rows = resp.data or []
-            if not rows:
-                break
-            for r in rows:
-                s_url = r.get("store_url")
-                if s_url:
-                    dom = extraer_dominio(s_url)
-                    raiz = dominio_raiz(dom)
-                    if raiz:
-                        stores_existentes.add(raiz)
-            if len(rows) < limit:
-                break
-            offset += limit
-    except Exception as e:
-        print(f"[Supabase Aviso] Error obteniendo productos_validos: {e}")
+    offset = 0
+    limit = 1000
+    while True:
+        resp = sb.table("productos_validos").select("store_url").range(offset, offset + limit - 1).execute()
+        rows = resp.data or []
+        for row in rows:
+            store_url = row.get("store_url")
+            if store_url:
+                root = dominio_raiz(extraer_dominio(store_url))
+                if root:
+                    stores_existentes.add(root)
+        if len(rows) < limit:
+            break
+        offset += len(rows)
 
-    print("[Supabase] Obteniendo EANs de 13 dígitos desde 'catalogo_completo' (todos los rubros)...")
+    print("[Supabase] Obteniendo EANs de 13 dígitos desde 'catalogo_completo'...")
     pool: List[Dict[str, str]] = []
     seen_eans: Set[str] = set()
-    try:
-        offset = 0
-        limit = 1000
-        fetched_total = 0
-        while fetched_total < 50000:
-            resp = sb.table("catalogo_completo").select("ean, nombre, marca, cat1, cat2").range(offset, offset + limit - 1).execute()
-            rows = resp.data or []
-            if not rows:
-                break
-            for r in rows:
-                ean = str(r.get("ean") or "").strip()
-                if len(ean) != 13 or ean in seen_eans:
-                    continue
-                marca = str(r.get("marca") or "").strip()
-                if not marca:
-                    continue
-                marca_up = marca.upper()
-                if any(mp in marca_up for mp in MARCAS_PROPIAS_EXCLUIR):
-                    continue
-                nombre = str(r.get("nombre") or "").strip()
-                cat1 = str(r.get("cat1") or "").strip()
-                cat2 = str(r.get("cat2") or "").strip()
-
-                seen_eans.add(ean)
-                pool.append({
-                    "ean": ean,
-                    "nombre": nombre,
-                    "marca": marca,
-                    "cat1": cat1,
-                    "rubro": f"{cat1} > {cat2}" if cat1 and cat2 else (cat1 or cat2 or "General"),
-                })
-            if len(rows) < limit:
-                break
-            offset += limit
-            fetched_total += len(rows)
-    except Exception as e:
-        print(f"[Supabase Error] Error consultando catalogo_completo: {e}")
-
+    offset = 0
+    limit = 1000
+    fetched_total = 0
+    estado_eans = estado_eans or {}
+    while fetched_total < 100000:
+        resp = sb.table("catalogo_completo").select("ean, nombre, marca, cat1, cat2").range(offset, offset + limit - 1).execute()
+        rows = resp.data or []
+        if not rows:
+            break
+        for row in rows:
+            ean = re.sub(r"\D", "", str(row.get("ean") or ""))
+            if not is_valid_ean13(ean) or ean in seen_eans:
+                continue
+            marca = " ".join(str(row.get("marca") or "").upper().split())
+            # Comparación exacta: no excluir marcas legítimas que contengan "DIA" como parte del nombre.
+            if not marca or marca in MARCAS_PROPIAS_EXCLUIR:
+                continue
+            if not should_process_ean(estado_eans.get(ean), datetime.now(timezone.utc).isoformat()):
+                continue
+            nombre = str(row.get("nombre") or "").strip()
+            cat1 = str(row.get("cat1") or "").strip()
+            cat2 = str(row.get("cat2") or "").strip()
+            seen_eans.add(ean)
+            pool.append({
+                "ean": ean,
+                "nombre": nombre,
+                "marca": marca,
+                "cat1": cat1,
+                "rubro": f"{cat1} > {cat2}" if cat1 and cat2 else (cat1 or cat2 or "General"),
+            })
+        fetched_total += len(rows)
+        offset += len(rows)
+        if len(rows) < limit:
+            break
     random.shuffle(pool)
-    print(f"[Supabase] Se obtuvieron {len(pool)} EANs candidatos válidos.")
+    print(f"[Supabase] {len(pool)} EANs nuevos o con reintento vencido; {len(stores_existentes)} dominios existentes.")
     return pool[:cantidad], stores_existentes
 
 
@@ -322,18 +391,67 @@ def analizar_ubicacion_ean(html_raw: str, ean: str) -> List[str]:
     return ubicaciones
 
 
+def host_publico_para_fetch(host: str) -> bool:
+    host = (host or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        if "." not in host:
+            return False
+        try:
+            resolved = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            addresses = {entry[4][0] for entry in resolved if entry and entry[4]}
+            return bool(addresses) and all(
+                ipaddress.ip_address(address.split("%", 1)[0]).is_global
+                for address in addresses
+            )
+        except (OSError, ValueError):
+            # DNS ausente/ambiguo: fallar cerrado y no enviar la petición HTTP.
+            return False
+
+
+def get_con_redirecciones_seguras(url: str, max_redirects: int = 5):
+    current = url
+    for _ in range(max_redirects + 1):
+        parsed = urlparse(current)
+        if parsed.scheme not in {"http", "https"} or not host_publico_para_fetch(parsed.hostname or ""):
+            return None
+        response = requests.get(
+            current,
+            headers=HEADERS_HTTP,
+            timeout=(8, 16),
+            allow_redirects=False,
+        )
+        if response.status_code in (301, 302, 303, 307, 308):
+            location = response.headers.get("Location")
+            response.close()
+            if not location:
+                return None
+            current = urljoin(current, location)
+            continue
+        return response
+    return None
+
+
 def verificar_url_con_ean(
     url: str,
-    item_ean: Dict[str, str],
+    item_ean: Any,
     excluir_raices: Set[str],
 ) -> Dict[str, Any]:
+    items_ean = item_ean if isinstance(item_ean, list) else [item_ean]
+    items_ean = [item for item in items_ean if item]
+    if not items_ean:
+        return {"ean_presente_en_html": False}
+    principal = items_ean[0]
     resultado: Dict[str, Any] = {
         "url": url,
         "dominio": extraer_dominio(url),
         "dominio_raiz": dominio_raiz(extraer_dominio(url)),
-        "ean_buscado": item_ean["ean"],
-        "producto_referencia": item_ean["nombre"],
-        "rubro": item_ean["rubro"],
+        "ean_buscado": principal["ean"],
+        "producto_referencia": principal["nombre"],
+        "rubro": principal["rubro"],
         "ean_presente_en_html": False,
         "ubicacion_ean": [],
         "plataforma": "",
@@ -343,53 +461,86 @@ def verificar_url_con_ean(
     }
 
     try:
-        resp = requests.get(url, headers=HEADERS_HTTP, timeout=14)
+        resp = get_con_redirecciones_seguras(url)
+        if resp is None:
+            return resultado
         resultado["http_status"] = resp.status_code
         url_final = limpiar_url(resp.url) or url
         dom_final = extraer_dominio(url_final)
         raiz_final = dominio_raiz(dom_final)
-
         if raiz_final in excluir_raices or raiz_final in DOMINIOS_IGNORAR:
             return resultado
-
         resultado["url"] = url_final
         resultado["dominio"] = dom_final
         resultado["dominio_raiz"] = raiz_final
-
         if resp.status_code != 200:
             return resultado
 
         html_raw = resp.text
-        ean = item_ean["ean"]
-
-        if ean not in html_raw:
+        coincidencias = []
+        for item in items_ean:
+            ean_actual = item["ean"]
+            evidencia_actual = product_ean_evidence(html_raw, ean_actual, url_final)
+            if evidencia_actual.get("valid"):
+                coincidencias.append({
+                    "ean": ean_actual,
+                    "producto": item.get("nombre", ""),
+                    "rubro": item.get("rubro", ""),
+                    "evidencia": evidencia_actual,
+                })
+        if not coincidencias:
             with PRINT_LOCK:
-                print(f"  [sin-ean] {dom_final} -> HTTP 200 pero el código {ean} no está en el HTML")
+                print(f"  [sin-ean-producto] {dom_final} -> no hay EAN vinculado a datos de producto")
             return resultado
 
+        ean = coincidencias[0]["ean"]
+        evidencia = coincidencias[0]["evidencia"]
         html_lower = html_raw.lower()
         headers_lower = " ".join(f"{k}:{v}" for k, v in resp.headers.items()).lower()
+        ubicaciones = []
+        for coincidencia in coincidencias:
+            for ubicacion in coincidencia["evidencia"].get("locations", []):
+                if ubicacion not in ubicaciones:
+                    ubicaciones.append(ubicacion)
+        # Retener la explicación antigua cuando aporta datos, pero no usarla como criterio de aceptación.
+        for ubicacion in analizar_ubicacion_ean(html_raw, ean):
+            if ubicacion not in ubicaciones:
+                ubicaciones.append(ubicacion)
 
-        ubicaciones = analizar_ubicacion_ean(html_raw, ean)
         plataforma = detectar_plataforma(html_lower, headers_lower)
         tiene_precio = bool(re.search(r"\$\s*\d[\d\.,]*", html_raw)) or ('"price"' in html_lower)
-
         resultado["ean_presente_en_html"] = True
+        resultado["ean_buscado"] = ean
+        resultado["eans_asociados"] = list(dict.fromkeys(x["ean"] for x in coincidencias))
+        resultado["relaciones_ean"] = coincidencias
+        resultado["evidencia_ean"] = {
+            x["ean"]: {
+                "method": x["evidencia"].get("method"),
+                "confidence": x["evidencia"].get("confidence"),
+            } for x in coincidencias
+        }
+        resultado["producto_referencia"] = coincidencias[0]["producto"]
+        resultado["rubro"] = coincidencias[0]["rubro"]
         resultado["ubicacion_ean"] = ubicaciones
         resultado["plataforma"] = plataforma
         resultado["tiene_precio_visible"] = tiene_precio
         resultado["_html_raw"] = html_raw
-
         with PRINT_LOCK:
-            print(
-                f"  [OK EAN] {url_final}\n"
-                f"           Tienda: {raiz_final} | Plataforma: {plataforma} | "
-                f"EAN en: {', '.join(ubicaciones)} | Precio: {'SÍ' if tiene_precio else 'NO'}"
-            )
+            print(f"  [OK EAN PRODUCTO] {url_final} | {raiz_final} | EANs: {', '.join(resultado['eans_asociados'])}")
+    except requests.RequestException as e:
+        resultado["_retryable_failure"] = True
+        with PRINT_LOCK:
+            print(f"  [error-http] {resultado['dominio']} -> {type(e).__name__}")
     except Exception as e:
+        resultado["_retryable_failure"] = True
         with PRINT_LOCK:
             print(f"  [error ] {resultado['dominio']} -> {type(e).__name__}")
-
+    finally:
+        try:
+            if "resp" in locals() and resp is not None:
+                resp.close()
+        except Exception:
+            pass
     return resultado
 
 
@@ -460,10 +611,13 @@ def analizar_tienda_con_gemini(dominio_raiz: str, html_raw: str, ean: str) -> Di
     fragmentos = extraer_fragmentos_html(html_raw, ean)
 
     prompt = (
-        f"Analiza los siguientes fragmentos HTML extraídos de la tienda online '{dominio_raiz}' donde aparece el producto con EAN {ean}.\n"
+        f"Analiza el dominio '{dominio_raiz}' y los fragmentos HTML donde aparece el EAN {ean}.\n"
+        "Clasifica si vende productos directamente con catálogo propio, o si es comparador/agregador, directorio, "
+        "base de datos, sitio informativo o portal sin venta directa. No marques como no-tienda un sitio bloqueado, "
+        "con CAPTCHA, timeout o HTML insuficiente: en esos casos usa null.\n"
         f"Devuelve ÚNICAMENTE un objeto JSON válido con la siguiente estructura exacta:\n"
         "{\n"
-        '  "es_tienda_real": boolean,\n'
+        '  "es_tienda_real": boolean|null,\n'
         '  "motivo_descarte": string,\n'
         '  "estrategia_recomendada": "api_vtex" | "api_woocommerce" | "api_shopify" | "json_ld" | "next_data" | "html_css",\n'
         '  "campos_detectados": {\n'
@@ -517,6 +671,19 @@ def analizar_tienda_con_gemini(dominio_raiz: str, html_raw: str, ean: str) -> Di
         return {}
 
 
+def respaldar_historico_una_vez() -> None:
+    """Preserva los archivos originales antes de la primera migración de calidad."""
+    os.makedirs("backups", exist_ok=True)
+    copias = (
+        (OUTPUT_JSON, os.path.join("backups", "urls_con_ean_verificado.pre_quality_fix.json")),
+        (OUTPUT_TXT, os.path.join("backups", "urls_verificadas.pre_quality_fix.txt")),
+    )
+    for origen, destino in copias:
+        if os.path.isfile(origen) and not os.path.exists(destino):
+            shutil.copy2(origen, destino)
+            print(f"[Backup] Histórico original preservado en {destino}")
+
+
 def guardar_atomico_texto(ruta_destino: str, contenido: str) -> None:
     tmp_path = f"{ruta_destino}.{os.getpid()}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
@@ -530,6 +697,9 @@ def guardar_atomico_texto(ruta_destino: str, contenido: str) -> None:
         except PermissionError:
             time.sleep(0.25)
     os.replace(tmp_path, ruta_destino)
+
+def atomic_write_json(path: str, payload: Any) -> None:
+    guardar_atomico_texto(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def enviar_notificacion_telegram(
@@ -610,48 +780,84 @@ def enviar_notificacion_telegram(
 # ==============================================================================
 def main() -> None:
     try:
-        cant = int(os.getenv("CANTIDAD_EANS", "40").strip())
+        cant = max(1, min(int(os.getenv("CANTIDAD_EANS", "40").strip()), 500))
     except ValueError:
         cant = 40
 
     try:
-        max_workers = int(os.getenv("VERIFICATION_WORKERS", "5").strip())
+        max_workers = max(1, min(int(os.getenv("VERIFICATION_WORKERS", "5").strip()), 10))
     except ValueError:
         max_workers = 5
 
     try:
-        pause_min = float(os.getenv("YAHOO_PAUSE_MIN", "3.0").strip())
+        pause_min = max(1.0, float(os.getenv("YAHOO_PAUSE_MIN", "3.0").strip()))
+        pause_max = max(pause_min, float(os.getenv("YAHOO_PAUSE_MAX", "6.0").strip()))
     except ValueError:
-        pause_min = 3.0
+        pause_min, pause_max = 3.0, 6.0
 
-    try:
-        pause_max = float(os.getenv("YAHOO_PAUSE_MAX", "6.0").strip())
-    except ValueError:
-        pause_max = 6.0
+    respaldar_historico_una_vez()
+    print(f"\n[0/3] Cargando URLs y estado persistente de EAN...")
+    cargar_urls_conocidas()  # escribe el índice canónico de diagnóstico en /tmp
+    eans_por_url_conocida, urls_rechazadas = cargar_relaciones_ean_conocidas()
+    estado_eans = {}
+    if os.path.exists("ean_processing_state.json"):
+        with open("ean_processing_state.json", "r", encoding="utf-8") as f:
+            estado_eans = json.load(f)
+    if not isinstance(estado_eans, dict):
+        raise RuntimeError("ean_processing_state.json tiene formato inválido; se detiene sin sobrescribir.")
+    store_state_persisted = {}
+    if os.path.exists("store_classification_state.json"):
+        with open("store_classification_state.json", "r", encoding="utf-8") as f:
+            store_state_persisted = json.load(f)
+    if not isinstance(store_state_persisted, dict):
+        raise RuntimeError("store_classification_state.json tiene formato inválido.")
+    dominios_no_comerciales = {
+        domain for domain, item in store_state_persisted.items()
+        if isinstance(item, dict) and item.get("status") == "NON_RETAIL"
+    }
 
-    print(f"\n[0/3] Cargando URLs ya conocidas de {OUTPUT_JSON} y {OUTPUT_TXT}...")
-    urls_conocidas = cargar_urls_conocidas()
+    print(f"\n[1/3] Seleccionando {cant} EANs pendientes desde Supabase...")
+    muestra, ya_conocidos = obtener_eans_muestra(cantidad=cant, estado_eans=estado_eans)
+    ya_conocidos.update(dominios_no_comerciales)
+    print(f"      Dominios omitidos por Supabase + clasificación no comercial: {len(ya_conocidos)}")
 
-    print(f"\n[1/3] Seleccionando {cant} EANs desde Supabase...")
-    muestra, ya_conocidos = obtener_eans_muestra(cantidad=cant)
-    print(f"      Cadenas ya scrapeadas en productos_validos (omitidas): {len(ya_conocidos)} dominios")
-
-    urls_candidatas: Dict[str, Dict[str, str]] = {}
+    urls_candidatas: Dict[str, Dict[str, Any]] = {}
     sesion = crear_sesion_busqueda()
 
     print(f"\n[2/3] Buscando {len(muestra)} EANs exactos en la web...")
     for idx, item in enumerate(muestra, 1):
+        estado_eans[item["ean"]] = {
+            "status": "SEARCHING",
+            "producto": item.get("nombre", ""),
+            "marca": item.get("marca", ""),
+            "last_attempt": datetime.now(timezone.utc).isoformat(),
+            "retry_at": None,
+        }
+        atomic_write_json("ean_processing_state.json", estado_eans)
         urls_raw, diag = buscar_urls_por_ean(sesion, item["ean"])
+        estado_eans[item["ean"]]["search_ok"] = ("HTTP 200" in diag)
+        estado_eans[item["ean"]]["candidate_count"] = 0
+        atomic_write_json("ean_processing_state.json", estado_eans)
         nuevas_en_paso = 0
         for u_raw in urls_raw:
             u_limpia = limpiar_url(u_raw)
             if not u_limpia or not es_url_candidata_valida(u_limpia, ya_conocidos):
                 continue
-            if u_limpia in urls_conocidas:
+            clave_url = canonical_url_key(u_limpia)
+            if not clave_url:
                 continue
-            if u_limpia not in urls_candidatas:
-                urls_candidatas[u_limpia] = item
+            # Ya existe el mismo vínculo: no volver a descargarlo. Si es un EAN nuevo
+            # sobre una URL aprobada, sí se verifica para guardar la relación adicional.
+            if clave_url in urls_rechazadas:
+                continue
+            if item["ean"] in eans_por_url_conocida.get(clave_url, set()):
+                continue
+            if clave_url not in urls_candidatas:
+                urls_candidatas[clave_url] = {"url": u_limpia, "items": {item["ean"]: item}}
                 nuevas_en_paso += 1
+            else:
+                urls_candidatas[clave_url]["items"][item["ean"]] = item
+            estado_eans[item["ean"]]["candidate_count"] = int(estado_eans[item["ean"]].get("candidate_count", 0)) + 1
 
         print(
             f"      ({idx}/{len(muestra)}) [{item['cat1']}] {item['ean']} "
@@ -663,15 +869,63 @@ def main() -> None:
     print(f"\n[3/3] Entrando al análisis de {len(urls_candidatas)} URLs candidatas nuevas en paralelo (workers: {max_workers})...")
     urls_verificadas: List[Dict[str, Any]] = []
 
+    eans_con_error_temporal = set()
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futuros = {
-            pool.submit(verificar_url_con_ean, url, item, ya_conocidos): url
-            for url, item in urls_candidatas.items()
+            pool.submit(verificar_url_con_ean, candidate["url"], list(candidate["items"].values()), ya_conocidos): candidate
+            for candidate in urls_candidatas.values()
         }
         for fut in as_completed(futuros):
+            candidate = futuros[fut]
             res = fut.result()
-            if res["ean_presente_en_html"]:
-                urls_verificadas.append(res)
+            if res.get("ean_presente_en_html"):
+                final_key = canonical_url_key(res.get("url", ""))
+                if final_key:
+                    urls_verificadas.append(res)
+            elif res.get("_retryable_failure") or res.get("http_status") in {408, 425, 429, 500, 502, 503, 504}:
+                eans_con_error_temporal.update(candidate["items"].keys())
+
+    # Deduplicar también después de resolver redirecciones. Una URL final puede
+    # haberse descubierto mediante distintas URLs de Yahoo o EAN distintos.
+    verificadas_por_clave: Dict[str, Dict[str, Any]] = {}
+    for record in urls_verificadas:
+        key = canonical_url_key(record.get("url", ""))
+        if not key:
+            continue
+        if key in verificadas_por_clave:
+            verificadas_por_clave[key] = merge_url_record(verificadas_por_clave[key], record)
+        else:
+            verificadas_por_clave[key] = record
+    urls_verificadas = list(verificadas_por_clave.values())
+
+    # Persistir el resultado de cada EAN: éxito definitivo, sin resultados con reintento,
+    # o fallo transitorio. Un SEARCHING abandonado se vuelve elegible al siguiente ciclo.
+    eans_verificados = {
+        ean for u in urls_verificadas
+        for ean in (u.get("eans_asociados") or [u.get("ean_buscado")])
+    }
+    for item in muestra:
+        ean = item["ean"]
+        current_status = estado_eans.get(ean, {})
+        if ean in eans_verificados:
+            current_status.update({"status": "PROCESSED", "retry_at": None, "verified_at": datetime.now(timezone.utc).isoformat()})
+        elif not current_status.get("search_ok") or ean in eans_con_error_temporal:
+            current_status.update({
+                "status": "FAILED",
+                "retry_at": (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat(),
+                "verified_at": datetime.now(timezone.utc).isoformat(),
+            })
+        else:
+            has_candidates = int(current_status.get("candidate_count", 0)) > 0
+            current_status.update({
+                "status": "NO_VALID_PRODUCT_URL" if has_candidates else "NO_RESULTS",
+                "retry_at": (
+                    datetime.now(timezone.utc) + timedelta(days=30 if has_candidates else 45)
+                ).isoformat(),
+                "verified_at": datetime.now(timezone.utc).isoformat(),
+            })
+        estado_eans[ean] = current_status
+    atomic_write_json("ean_processing_state.json", estado_eans)
 
     tiendas_previas_map: Dict[str, Dict[str, Any]] = {}
     urls_previas_map: Dict[str, Dict[str, Any]] = {}
@@ -686,15 +940,24 @@ def main() -> None:
             total_candidatas_previas = int(data_prev.get("total_urls_candidatas_visitadas", 0))
             for u_item in data_prev.get("todas_las_urls_verificadas", []):
                 if u_item.get("url"):
-                    urls_previas_map[u_item["url"]] = u_item
+                    key = canonical_url_key(u_item["url"]) or u_item["url"]
+                    urls_previas_map[key] = u_item
             for t_item in data_prev.get("tiendas_agrupadas", []):
                 if t_item.get("dominio"):
                     tiendas_previas_map[t_item["dominio"]] = t_item
         except Exception as e:
-            print(f"[Aviso] No se pudo leer {OUTPUT_JSON} previo ({e}), se creará desde cero.")
+            raise RuntimeError(
+                f"No se pudo leer el histórico {OUTPUT_JSON}; se detiene para no sobrescribir datos: {e}"
+            ) from e
 
+    legacy_url_keys = set(urls_previas_map.keys())
     for item in urls_verificadas:
-        urls_previas_map[item["url"]] = item
+        key = canonical_url_key(item["url"]) or item["url"]
+        if key not in urls_previas_map:
+            urls_previas_map[key] = item
+        else:
+            existing = urls_previas_map[key]
+            urls_previas_map[key] = merge_url_record(existing, item)
 
     todas_urls_combinadas = list(urls_previas_map.values())
 
@@ -721,8 +984,9 @@ def main() -> None:
             g["ubicaciones_ean_detectadas"].add(ub)
         for m in t_prev.get("urls_muestra", []):
             u_m = m.get("url")
-            if u_m and u_m not in g["_urls_vistas"]:
-                g["_urls_vistas"].add(u_m)
+            u_m_key = canonical_url_key(u_m or "") or u_m
+            if u_m and u_m_key not in g["_urls_vistas"]:
+                g["_urls_vistas"].add(u_m_key)
                 g["urls_muestra"].append(m)
 
     # Mapear _html_raw y ean por URL verificada para análisis de Gemini
@@ -737,64 +1001,249 @@ def main() -> None:
             grupo["plataforma"] = item["plataforma"]
         for ub in item["ubicacion_ean"]:
             grupo["ubicaciones_ean_detectadas"].add(ub)
-        if item["url"] not in grupo["_urls_vistas"]:
-            grupo["_urls_vistas"].add(item["url"])
+        item_url_key = canonical_url_key(item["url"]) or item["url"]
+        if item_url_key not in grupo["_urls_vistas"]:
+            grupo["_urls_vistas"].add(item_url_key)
             grupo["urls_muestra"].append({
                 "url": item["url"],
                 "ean": item["ean_buscado"],
+                "eans_asociados": item.get("eans_asociados") or [item["ean_buscado"]],
                 "producto": item["producto_referencia"],
                 "rubro": item["rubro"],
                 "ubicacion_ean": item["ubicacion_ean"],
+                "evidencia_ean": item.get("evidencia_ean", {}),
                 "tiene_precio_visible": item["tiene_precio_visible"],
             })
 
-    # Ejecutar análisis con Gemini (solo 1 vez por dominio raíz nuevo que aún no tenga campo "analisis_gemini")
-    print("\n[Gemini] Verificando análisis de tiendas con Gemini...")
-    for raiz, info in por_tienda.items():
-        if not info.get("analisis_gemini"):
-            # Buscar una URL muestra con html_raw disponible
-            html_raw_snippet = ""
-            ean_usado = ""
-            for m in info["urls_muestra"]:
-                u = m["url"]
-                if u in html_raw_por_url and html_raw_por_url[u]:
-                    html_raw_snippet = html_raw_por_url[u]
-                    ean_usado = ean_por_url.get(u, m.get("ean", ""))
-                    break
-            
-            # Si no está en memoria pero está en urls_muestra, intentar fetch rápido
-            if not html_raw_snippet and info["urls_muestra"]:
-                u_ejemplo = info["urls_muestra"][0]["url"]
-                ean_usado = info["urls_muestra"][0]["ean"]
-                try:
-                    resp_ex = requests.get(u_ejemplo, headers=HEADERS_HTTP, timeout=12)
-                    if resp_ex.status_code == 200:
-                        html_raw_snippet = resp_ex.text
-                except Exception:
-                    pass
+    # Limitar consultas Gemini para que la migración histórica no exceda cuota o timeout.
+    try:
+        gemini_max = max(1, min(int(os.getenv("GEMINI_MAX_STORES_PER_RUN", "20")), 50))
+    except ValueError:
+        gemini_max = 20
+    gemini_used = 0
+    domains_discovered_this_run = {item.get("dominio_raiz") for item in urls_verificadas}
 
-            if html_raw_snippet and ean_usado:
-                print(f"[Gemini] Ejecutando análisis para tienda nueva: {raiz}")
-                analisis_res = analizar_tienda_con_gemini(raiz, html_raw_snippet, ean_usado)
-                if analisis_res:
-                    info["analisis_gemini"] = analisis_res
-                else:
-                    info["analisis_gemini"] = {
-                        "es_tienda_real": False,
-                        "motivo_descarte": "Fallo o timeout en análisis Gemini",
-                        "estrategia_recomendada": "html_css",
-                        "campos_detectados": {},
-                        "urls_categorias_muestra": []
-                    }
-                time.sleep(1.0)
-            else:
-                info["analisis_gemini"] = {
-                    "es_tienda_real": False,
-                    "motivo_descarte": "Sin HTML disponible para análisis",
-                    "estrategia_recomendada": "html_css",
-                    "campos_detectados": {},
-                    "urls_categorias_muestra": []
-                }
+    print(f"\n[Gemini] Analizando hasta {gemini_max} dominios por corrida...")
+    ordered_stores = sorted(
+        por_tienda.items(),
+        key=lambda pair: (pair[0] not in domains_discovered_this_run, pair[0]),
+    )
+    for raiz, info in ordered_stores:
+        cached = store_state_persisted.get(raiz, {})
+        cached_status = cached.get("status") if isinstance(cached, dict) else None
+        if cached_status in {"RETAIL", "NON_RETAIL"}:
+            info["analisis_gemini"] = cached.get("analysis") or info.get("analisis_gemini") or {}
+            continue
+        retry_at = str(cached.get("retry_at") or "") if isinstance(cached, dict) else ""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if retry_at and retry_at > now_iso:
+            info["analisis_gemini"] = cached.get("analysis") or info.get("analisis_gemini") or {}
+            continue
+        retry_due = bool(retry_at) and retry_at <= now_iso
+        needs_analysis = not info.get("analisis_gemini") or (cached_status == "UNKNOWN" and retry_due)
+        if not needs_analysis:
+            continue
+        if gemini_used >= gemini_max:
+            # La clasificación queda UNKNOWN y se intentará en una próxima corrida.
+            info["analisis_gemini"] = cached.get("analysis") or info.get("analisis_gemini") or {}
+            continue
+        gemini_used += 1
+
+        html_raw_snippet = ""
+        ean_usado = ""
+        for sample in info["urls_muestra"]:
+            sample_url = sample["url"]
+            if sample_url in html_raw_por_url and html_raw_por_url[sample_url]:
+                html_raw_snippet = html_raw_por_url[sample_url][:2_000_000]
+                ean_usado = ean_por_url.get(sample_url, sample.get("ean", ""))
+                break
+
+        # Recuperación segura del HTML si no está disponible en memoria.
+        if not html_raw_snippet and info["urls_muestra"]:
+            sample = info["urls_muestra"][0]
+            ean_usado = sample.get("ean", "")
+            try:
+                sample_response = get_con_redirecciones_seguras(sample["url"])
+                if sample_response is not None:
+                    try:
+                        if sample_response.status_code == 200:
+                            html_raw_snippet = sample_response.text[:2_000_000]
+                    finally:
+                        sample_response.close()
+            except requests.RequestException as exc:
+                print(f"[Gemini] No se pudo recuperar HTML de {raiz}: {type(exc).__name__}")
+
+        if html_raw_snippet and ean_usado:
+            print(f"[Gemini] Analizando {raiz} ({gemini_used}/{gemini_max})...")
+            analysis = analizar_tienda_con_gemini(raiz, html_raw_snippet, ean_usado)
+            info["analisis_gemini"] = analysis if analysis else {}
+            time.sleep(1.0)
+        else:
+            info["analisis_gemini"] = {}
+    # No comerciales se excluyen; errores o falta de HTML quedan como UNKNOWN.
+    clasificaciones = {}
+    store_state = dict(store_state_persisted)
+    for raiz, info in por_tienda.items():
+        analysis = info.get("analisis_gemini") or {}
+        cached = store_state.get(raiz, {})
+        status = cached.get("status") if isinstance(cached, dict) else None
+        if status not in {"RETAIL", "NON_RETAIL"}:
+            status = classify_store_analysis(analysis)
+        clasificaciones[raiz] = status
+        info["clasificacion_tienda"] = status
+        preserved_analysis = analysis or (cached.get("analysis") if isinstance(cached, dict) else {}) or {}
+        preserved_reason = (
+            preserved_analysis.get("motivo_descarte", "")
+            if isinstance(preserved_analysis, dict) else ""
+        ) or (cached.get("reason", "") if isinstance(cached, dict) else "")
+        old_retry_at = str(cached.get("retry_at") or "") if isinstance(cached, dict) else ""
+        if status == "UNKNOWN":
+            retry_at = old_retry_at if old_retry_at > datetime.now(timezone.utc).isoformat() else (
+                datetime.now(timezone.utc) + timedelta(hours=12)
+            ).isoformat()
+        else:
+            retry_at = None
+        store_state[raiz] = {
+            "status": status,
+            "analysis": preserved_analysis,
+            "reason": preserved_reason,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "retry_at": retry_at,
+        }
+
+    review_data = {}
+    rejected_data = {}
+    for filename, target in (("urls_en_revision.json", review_data), ("urls_descartadas.json", rejected_data)):
+        if os.path.exists(filename):
+            with open(filename, "r", encoding="utf-8") as f:
+                old_data = json.load(f)
+            records = old_data.get("urls", []) if isinstance(old_data, dict) else []
+            for record in records:
+                key = canonical_url_key(record.get("url", "")) or record.get("url", "")
+                if key:
+                    target[key] = record
+
+    # Si una URL en revisión aparece con un EAN nuevo, guardar también esa relación.
+    for record in urls_verificadas:
+        key = canonical_url_key(record.get("url", "")) or record.get("url", "")
+        if key in review_data:
+            review_data[key] = merge_url_record(review_data[key], record)
+
+    # Re-evaluar periódicamente las URLs en revisión. Así UNKNOWN no se vuelve
+    # permanente ni provoca que el buscador descubra la misma URL en cada corrida.
+    review_by_domain: Dict[str, List[Tuple[str, Dict[str, Any]]]] = defaultdict(list)
+    for review_key, review_item in review_data.items():
+        review_domain = str(review_item.get("dominio_raiz") or dominio_raiz(review_item.get("url", "")))
+        if review_domain:
+            review_by_domain[review_domain].append((review_key, review_item))
+
+    for review_domain, review_items in review_by_domain.items():
+        cached = store_state.get(review_domain, {})
+        status = str(cached.get("status") or "UNKNOWN").upper()
+        retry_at = str(cached.get("retry_at") or "")
+        if status == "UNKNOWN" and (not retry_at or retry_at <= datetime.now(timezone.utc).isoformat()):
+            if gemini_used >= gemini_max:
+                cached["retry_at"] = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()
+                store_state[review_domain] = cached
+                continue
+            gemini_used += 1
+            sample_html = ""
+            sample_ean = ""
+            for sample_record in [entry[1] for entry in review_items[:5]]:
+                sample_ean = str(sample_record.get("ean_buscado") or sample_record.get("ean") or "")
+                try:
+                    sample_response = get_con_redirecciones_seguras(sample_record.get("url", ""))
+                    if sample_response is not None:
+                        try:
+                            if sample_response.status_code == 200:
+                                sample_html = sample_response.text[:2_000_000]
+                        finally:
+                            sample_response.close()
+                except requests.RequestException as exc:
+                    print(f"[Revision] No se pudo recuperar HTML de {review_domain}: {type(exc).__name__}")
+                if sample_html:
+                    break
+            analysis = analizar_tienda_con_gemini(review_domain, sample_html, sample_ean) if sample_html and sample_ean else {};
+            status = classify_store_analysis(analysis)
+            cached = {
+                "status": status,
+                "analysis": analysis,
+                "reason": analysis.get("motivo_descarte", "Sin evidencia concluyente") if isinstance(analysis, dict) else "Sin evidencia concluyente",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "retry_at": (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat() if status == "UNKNOWN" else None,
+            }
+            store_state[review_domain] = cached
+            clasificaciones[review_domain] = status
+            print(f"[Revision] {review_domain}: {status}")
+
+        if status == "RETAIL":
+            for review_key, review_item in review_items:
+                promoted = dict(review_item)
+                promoted.pop("clasificacion", None)
+                promoted.pop("motivo_clasificacion", None)
+                urls_previas_map[review_key] = promoted
+                review_data.pop(review_key, None)
+                group = por_tienda[review_domain]
+                group["dominio"] = review_domain
+                group["plataforma"] = promoted.get("plataforma") or group.get("plataforma", "")
+                group["analisis_gemini"] = cached.get("analysis") or group.get("analisis_gemini", {})
+                group["clasificacion_tienda"] = "RETAIL"
+                sample_url = promoted.get("url", "")
+                sample_url_key = canonical_url_key(sample_url) or sample_url
+                if sample_url_key not in group["_urls_vistas"]:
+                    group["_urls_vistas"].add(sample_url_key)
+                    group["urls_muestra"].append({
+                        "url": sample_url,
+                        "ean": promoted.get("ean_buscado", ""),
+                        "eans_asociados": promoted.get("eans_asociados") or [promoted.get("ean_buscado", "")],
+                        "producto": promoted.get("producto_referencia", ""),
+                        "rubro": promoted.get("rubro", ""),
+                        "ubicacion_ean": promoted.get("ubicacion_ean", []),
+                        "tiene_precio_visible": promoted.get("tiene_precio_visible", False),
+                    })
+                    group["ubicaciones_ean_detectadas"].update(promoted.get("ubicacion_ean") or [])
+        elif status == "NON_RETAIL":
+            for review_key, review_item in review_items:
+                rejected = dict(review_item)
+                rejected["clasificacion"] = "NON_RETAIL"
+                rejected["motivo_clasificacion"] = cached.get("reason") or "Dominio no comercial"
+                rejected_data[review_key] = rejected
+                review_data.pop(review_key, None)
+
+    new_url_keys = {canonical_url_key(item.get("url", "")) or item.get("url", "") for item in urls_verificadas}
+    for key, item in list(urls_previas_map.items()):
+        domain = item.get("dominio_raiz") or dominio_raiz(item.get("url", ""))
+        cached_domain_state = store_state.get(domain, {})
+        status = clasificaciones.get(
+            domain,
+            str(cached_domain_state.get("status") or "UNKNOWN").upper()
+            if isinstance(cached_domain_state, dict) else "UNKNOWN",
+        )
+        if status == "NON_RETAIL":
+            rejected = {key: value for key, value in item.items() if key != "_html_raw"}
+            rejected["clasificacion"] = "NON_RETAIL"
+            rejected["motivo_clasificacion"] = (por_tienda.get(domain, {}).get("analisis_gemini") or {}).get("motivo_descarte", "Dominio no comercial")
+            rejected_data[key] = rejected
+            urls_previas_map.pop(key, None)
+        elif status == "UNKNOWN":
+            review = {key: value for key, value in item.items() if key != "_html_raw"}
+            review["clasificacion"] = "UNKNOWN"
+            review["motivo_clasificacion"] = "Clasificación comercial no concluyente; pendiente de reintento"
+            review_data[key] = review
+            urls_previas_map.pop(key, None)
+        elif status == "RETAIL":
+            review_data.pop(key, None)
+            rejected_data.pop(key, None)
+
+    retained_keys = set(urls_previas_map.keys())
+    for domain, info in list(por_tienda.items()):
+        info["urls_muestra"] = [
+            sample for sample in info["urls_muestra"]
+            if (canonical_url_key(sample.get("url", "")) or sample.get("url", "")) in retained_keys
+        ]
+        info["cantidad_urls_verificadas"] = len(info["urls_muestra"])
+        if not info["urls_muestra"]:
+            por_tienda.pop(domain, None)
 
     tiendas_ordenadas = []
     for raiz, info in por_tienda.items():
@@ -805,15 +1254,22 @@ def main() -> None:
 
     tiendas_ordenadas.sort(key=lambda x: x["cantidad_urls_verificadas"], reverse=True)
 
+    # La lista final debe reflejar las promociones, revisiones y descartes aplicados arriba.
+    todas_urls_combinadas = list(urls_previas_map.values())
+
     # Limpiar clave interna _html_raw de todas_las_urls_verificadas antes de guardar
     for u_item in todas_urls_combinadas:
         u_item.pop("_html_raw", None)
 
     salida = {
-        "total_eans_buscados": total_eans_previos + len(muestra),
+        "schema_version": 2,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "total_eans_buscados": len(estado_eans),
         "total_urls_candidatas_visitadas": total_candidatas_previas + len(urls_candidatas),
         "total_urls_con_ean_verificado": len(todas_urls_combinadas),
         "total_tiendas_distintas": len(tiendas_ordenadas),
+        "total_urls_en_revision": len(review_data),
+        "total_urls_descartadas": len(rejected_data),
         "tiendas_agrupadas": tiendas_ordenadas,
         "todas_las_urls_verificadas": todas_urls_combinadas,
     }
@@ -821,8 +1277,29 @@ def main() -> None:
     guardar_atomico_texto(OUTPUT_JSON, json.dumps(salida, ensure_ascii=False, indent=2))
     guardar_atomico_texto(
         OUTPUT_TXT,
-        "\n".join(u["url"] for u in todas_urls_combinadas) + ("\n" if todas_urls_combinadas else ""),
+        "\n".join(sorted({u["url"] for u in todas_urls_combinadas if u.get("url")})) + ("\n" if todas_urls_combinadas else ""),
     )
+    atomic_write_json("urls_en_revision.json", {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "total": len(review_data),
+        "urls": list(review_data.values()),
+    })
+    atomic_write_json("urls_descartadas.json", {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "total": len(rejected_data),
+        "urls": list(rejected_data.values()),
+    })
+    atomic_write_json("store_classification_state.json", store_state)
+    atomic_write_json("ean_processing_state.json", estado_eans)
+
+    # Telegram informa sólo URLs que superaron la clasificación de tienda real.
+    urls_verificadas = [
+        item for item in urls_verificadas
+        if (
+            (canonical_url_key(item.get("url", "")) or item.get("url", "")) in urls_previas_map
+            and (canonical_url_key(item.get("url", "")) or item.get("url", "")) not in legacy_url_keys
+        )
+    ]
 
     print("\n" + "=" * 82)
     print(
