@@ -1198,7 +1198,12 @@ def main() -> None:
     new_url_keys = {canonical_url_key(item.get("url", "")) or item.get("url", "") for item in urls_verificadas}
     for key, item in list(urls_previas_map.items()):
         domain = item.get("dominio_raiz") or dominio_raiz(item.get("url", ""))
-        status = clasificaciones.get(domain, "UNKNOWN")
+        cached_domain_state = store_state.get(domain, {})
+        status = clasificaciones.get(
+            domain,
+            str(cached_domain_state.get("status") or "UNKNOWN").upper()
+            if isinstance(cached_domain_state, dict) else "UNKNOWN",
+        )
         if status == "NON_RETAIL":
             rejected = dict(item)
             rejected["clasificacion"] = "NON_RETAIL"
@@ -1233,6 +1238,9 @@ def main() -> None:
         tiendas_ordenadas.append(info)
 
     tiendas_ordenadas.sort(key=lambda x: x["cantidad_urls_verificadas"], reverse=True)
+
+    # La lista final debe reflejar las promociones, revisiones y descartes aplicados arriba.
+    todas_urls_combinadas = list(urls_previas_map.values())
 
     # Limpiar clave interna _html_raw de todas_las_urls_verificadas antes de guardar
     for u_item in todas_urls_combinadas:
