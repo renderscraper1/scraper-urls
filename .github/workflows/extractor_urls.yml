@@ -27,6 +27,11 @@ on:
         required: false
         default: "6.0"
         type: string
+      gemini_max_stores_per_run:
+        description: "Máximo de dominios a clasificar con Gemini por ejecución"
+        required: false
+        default: "20"
+        type: string
   schedule:
     - cron: "0 4 * * *"
 
@@ -74,6 +79,7 @@ jobs:
           YAHOO_PAUSE_MIN: ${{ github.event.inputs.yahoo_pause_min || secrets.YAHOO_PAUSE_MIN || '3.0' }}
           YAHOO_PAUSE_MAX: ${{ github.event.inputs.yahoo_pause_max || secrets.YAHOO_PAUSE_MAX || '6.0' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MAX_STORES_PER_RUN: ${{ github.event.inputs.gemini_max_stores_per_run || secrets.GEMINI_MAX_STORES_PER_RUN || '20' }}
         run: |
           cd target_repo
           pip install -r requirements.txt
