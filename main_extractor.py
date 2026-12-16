@@ -5,6 +5,7 @@ import ipaddress
 import os
 import random
 import shutil
+import socket
 import re
 import threading
 import time
@@ -397,7 +398,18 @@ def host_publico_para_fetch(host: str) -> bool:
     try:
         return ipaddress.ip_address(host).is_global
     except ValueError:
-        return "." in host
+        if "." not in host:
+            return False
+        try:
+            resolved = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            addresses = {entry[4][0] for entry in resolved if entry and entry[4]}
+            return bool(addresses) and all(
+                ipaddress.ip_address(address.split("%", 1)[0]).is_global
+                for address in addresses
+            )
+        except (OSError, ValueError):
+            # DNS ausente/ambiguo: fallar cerrado y no enviar la petición HTTP.
+            return False
 
 
 def get_con_redirecciones_seguras(url: str, max_redirects: int = 5):
