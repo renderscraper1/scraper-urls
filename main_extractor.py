@@ -213,11 +213,12 @@ def obtener_eans_muestra(
         if not rows:
             break
         for row in rows:
-            ean = re.sub(r"\\D", "", str(row.get("ean") or ""))
+            ean = re.sub(r"\D", "", str(row.get("ean") or ""))
             if not is_valid_ean13(ean) or ean in seen_eans:
                 continue
-            marca = str(row.get("marca") or "").strip()
-            if not marca or any(mp in marca.upper() for mp in MARCAS_PROPIAS_EXCLUIR):
+            marca = " ".join(str(row.get("marca") or "").upper().split())
+            # Comparación exacta: no excluir marcas legítimas que contengan "DIA" como parte del nombre.
+            if not marca or marca in MARCAS_PROPIAS_EXCLUIR:
                 continue
             if not should_process_ean(estado_eans.get(ean), datetime.now(timezone.utc).isoformat()):
                 continue
