@@ -1205,13 +1205,13 @@ def main() -> None:
             if isinstance(cached_domain_state, dict) else "UNKNOWN",
         )
         if status == "NON_RETAIL":
-            rejected = dict(item)
+            rejected = {key: value for key, value in item.items() if key != "_html_raw"}
             rejected["clasificacion"] = "NON_RETAIL"
             rejected["motivo_clasificacion"] = (por_tienda.get(domain, {}).get("analisis_gemini") or {}).get("motivo_descarte", "Dominio no comercial")
             rejected_data[key] = rejected
             urls_previas_map.pop(key, None)
         elif status == "UNKNOWN":
-            review = dict(item)
+            review = {key: value for key, value in item.items() if key != "_html_raw"}
             review["clasificacion"] = "UNKNOWN"
             review["motivo_clasificacion"] = "Clasificación comercial no concluyente; pendiente de reintento"
             review_data[key] = review
