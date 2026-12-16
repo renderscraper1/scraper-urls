@@ -169,6 +169,9 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
     if locations and product_schema_count == 1 and not item_list_schema_present:
         return {"valid": True, "locations": locations, "confidence": "high", "method": "structured_product_identifier"}
 
+    # A Product identifier found inside an ItemList is not a product-page identifier.
+    # Do not let that rejected evidence leak into the following meta-tag branch.
+    locations = []
     meta_tags = re.findall(r"<meta\b[^>]*>", html_raw, flags=re.IGNORECASE)
     for tag in meta_tags:
         attrs = _parse_attributes(tag)
