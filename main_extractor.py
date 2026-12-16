@@ -70,8 +70,9 @@ def limpiar_netloc(netloc: str) -> str:
 
 def extraer_dominio(url: str) -> str:
     try:
-        return limpiar_netloc(urlparse(url.strip()).netloc)
-    except Exception:
+        parsed = urlparse(url.strip())
+        return (parsed.hostname or "").lower().rstrip(".")
+    except (TypeError, ValueError):
         return ""
 
 
@@ -86,7 +87,13 @@ def limpiar_url(url: str) -> str:
         parsed = urlparse(url.strip())
         if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
             return ""
-        netloc = limpiar_netloc(parsed.netloc)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host:
+            return ""
+        netloc = f"[{host}]" if ":" in host else host
+        port = parsed.port
+        if port and not ((parsed.scheme.lower() == "https" and port == 443) or (parsed.scheme.lower() == "http" and port == 80)):
+            netloc += f":{port}"
         tracking = {"gclid", "dclid", "fbclid", "gbraid", "wbraid", "msclkid", "srsltid", "yclid", "mc_cid", "mc_eid", "_ga", "_gl"}
         pairs = [
             (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
