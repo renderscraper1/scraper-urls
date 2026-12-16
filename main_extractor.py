@@ -113,6 +113,38 @@ def es_url_candidata_valida(url: str, excluir_raices: Set[str]) -> bool:
     return True
 
 
+def cargar_relaciones_ean_conocidas() -> Tuple[Dict[str, Set[str]], Set[str]]:
+    """Índice por URL canónica para no repetir el mismo par URL+EAN."""
+    eans_por_url: Dict[str, Set[str]] = defaultdict(set)
+    en_cuarentena: Set[str] = set()
+
+    if os.path.exists(OUTPUT_JSON):
+        with open(OUTPUT_JSON, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for item in data.get("todas_las_urls_verificadas", []):
+            key = canonical_url_key(str(item.get("url") or ""))
+            if not key:
+                continue
+            eans = item.get("eans_asociados") or [item.get("ean_buscado", "")]
+            for ean in eans:
+                if ean:
+                    eans_por_url[key].add(str(ean))
+            for relation in item.get("relaciones_ean") or []:
+                if isinstance(relation, dict) and relation.get("ean"):
+                    eans_por_url[key].add(str(relation["ean"]))
+
+    for filename in ("urls_en_revision.json", "urls_descartadas.json"):
+        if os.path.exists(filename):
+            with open(filename, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for item in (data.get("urls", []) if isinstance(data, dict) else []):
+                key = canonical_url_key(str(item.get("url") or ""))
+                if key:
+                    en_cuarentena.add(key)
+
+    return eans_por_url, en_cuarentena
+
+
 def cargar_urls_conocidas() -> Set[str]:
     conocidas = set()
     if os.path.exists(OUTPUT_JSON):
@@ -740,6 +772,7 @@ def main() -> None:
     respaldar_historico_una_vez()
     print(f"\n[0/3] Cargando URLs y estado persistente de EAN...")
     urls_conocidas = cargar_urls_conocidas()
+    eans_por_url_conocida, urls_en_cuarentena = cargar_relaciones_ean_conocidas()
     estado_eans = {}
     if os.path.exists("ean_processing_state.json"):
         with open("ean_processing_state.json", "r", encoding="utf-8") as f:
@@ -786,6 +819,12 @@ def main() -> None:
                 continue
             clave_url = canonical_url_key(u_limpia)
             if not clave_url:
+                continue
+            # Ya existe el mismo vínculo: no volver a descargarlo. Si es un EAN nuevo
+            # sobre una URL aprobada, sí se verifica para guardar la relación adicional.
+            if clave_url in urls_en_cuarentena:
+                continue
+            if item["ean"] in eans_por_url_conocida.get(clave_url, set()):
                 continue
             if clave_url not in urls_candidatas:
                 urls_candidatas[clave_url] = {"url": u_limpia, "items": {item["ean"]: item}}
