@@ -4,6 +4,7 @@ import json
 import ipaddress
 import os
 import random
+import shutil
 import re
 import threading
 import time
@@ -18,7 +19,7 @@ from google import genai
 from google.genai import types
 from supabase import Client, create_client
 
-from extractor_core import canonical_url_key, classify_store_analysis, product_ean_evidence, should_process_ean
+from extractor_core import canonical_url_key, classify_store_analysis, merge_url_record, product_ean_evidence, should_process_ean
 
 OUTPUT_JSON = "urls_con_ean_verificado.json"
 OUTPUT_TXT = "urls_verificadas.txt"
@@ -609,6 +610,19 @@ def analizar_tienda_con_gemini(dominio_raiz: str, html_raw: str, ean: str) -> Di
         return {}
 
 
+def respaldar_historico_una_vez() -> None:
+    """Preserva los archivos originales antes de la primera migración de calidad."""
+    os.makedirs("backups", exist_ok=True)
+    copias = (
+        (OUTPUT_JSON, os.path.join("backups", "urls_con_ean_verificado.pre_quality_fix.json")),
+        (OUTPUT_TXT, os.path.join("backups", "urls_verificadas.pre_quality_fix.txt")),
+    )
+    for origen, destino in copias:
+        if os.path.isfile(origen) and not os.path.exists(destino):
+            shutil.copy2(origen, destino)
+            print(f"[Backup] Histórico original preservado en {destino}")
+
+
 def guardar_atomico_texto(ruta_destino: str, contenido: str) -> None:
     tmp_path = f"{ruta_destino}.{os.getpid()}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
@@ -724,6 +738,7 @@ def main() -> None:
     except ValueError:
         pause_max = 6.0
 
+    respaldar_historico_una_vez()
     print(f"\n[0/3] Cargando URLs y estado persistente de EAN...")
     urls_conocidas = cargar_urls_conocidas()
     estado_eans = {}
@@ -770,7 +785,7 @@ def main() -> None:
             if not u_limpia or not es_url_candidata_valida(u_limpia, ya_conocidos):
                 continue
             clave_url = canonical_url_key(u_limpia)
-            if not clave_url or clave_url in urls_conocidas:
+            if not clave_url:
                 continue
             if clave_url not in urls_candidatas:
                 urls_candidatas[clave_url] = {"url": u_limpia, "items": {item["ean"]: item}}
@@ -797,8 +812,21 @@ def main() -> None:
             res = fut.result()
             if res["ean_presente_en_html"]:
                 final_key = canonical_url_key(res["url"])
-                if final_key and final_key not in urls_conocidas:
+                if final_key:
                     urls_verificadas.append(res)
+
+    # Deduplicar también después de resolver redirecciones. Una URL final puede
+    # haberse descubierto mediante distintas URLs de Yahoo o EAN distintos.
+    verificadas_por_clave: Dict[str, Dict[str, Any]] = {}
+    for record in urls_verificadas:
+        key = canonical_url_key(record.get("url", ""))
+        if not key:
+            continue
+        if key in verificadas_por_clave:
+            verificadas_por_clave[key] = merge_url_record(verificadas_por_clave[key], record)
+        else:
+            verificadas_por_clave[key] = record
+    urls_verificadas = list(verificadas_por_clave.values())
 
     # Persistir el resultado de cada EAN: éxito definitivo, sin resultados con reintento,
     # o fallo transitorio. Un SEARCHING abandonado se vuelve elegible al siguiente ciclo.
@@ -854,9 +882,7 @@ def main() -> None:
             urls_previas_map[key] = item
         else:
             existing = urls_previas_map[key]
-            old_eans = list(existing.get("eans_asociados") or [existing.get("ean_buscado", "")])
-            new_eans = list(item.get("eans_asociados") or [item.get("ean_buscado", "")])
-            existing["eans_asociados"] = list(dict.fromkeys([x for x in old_eans + new_eans if x]))
+            urls_previas_map[key] = merge_url_record(existing, item)
 
     todas_urls_combinadas = list(urls_previas_map.values())
 
@@ -1140,7 +1166,10 @@ def main() -> None:
     # Telegram informa sólo URLs que superaron la clasificación de tienda real.
     urls_verificadas = [
         item for item in urls_verificadas
-        if (canonical_url_key(item.get("url", "")) or item.get("url", "")) in urls_previas_map
+        if (
+            (canonical_url_key(item.get("url", "")) or item.get("url", "")) in urls_previas_map
+            and (canonical_url_key(item.get("url", "")) or item.get("url", "")) not in legacy_url_keys
+        )
     ]
 
     print("\n" + "=" * 82)
