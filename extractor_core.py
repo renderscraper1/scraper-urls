@@ -128,6 +128,24 @@ def _is_product_node(node: Mapping[str, Any]) -> bool:
     return any(str(value).split("/")[-1].lower() in PRODUCT_TYPES for value in values)
 
 
+def _walk_product_nodes_outside_itemlist(value: Any, inside_itemlist: bool = False) -> Iterable[Mapping[str, Any]]:
+    """Yield Product nodes that are not merely products nested in an ItemList."""
+    if isinstance(value, dict):
+        raw_type = value.get("@type", "")
+        values = raw_type if isinstance(raw_type, list) else [raw_type]
+        is_item_list = any(
+            str(item).split("/")[-1].lower() == "itemlist" for item in values
+        )
+        nested_context = inside_itemlist or is_item_list
+        if _is_product_node(value) and not nested_context:
+            yield value
+        for child in value.values():
+            yield from _walk_product_nodes_outside_itemlist(child, nested_context)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_product_nodes_outside_itemlist(child, inside_itemlist)
+
+
 def _parse_attributes(tag: str) -> Dict[str, str]:
     attrs = {}
     for match in re.finditer(r"""([:\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", tag):
@@ -158,11 +176,12 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
             types = raw_type if isinstance(raw_type, list) else [raw_type]
             if any(str(value).split("/")[-1].lower() == "itemlist" for value in types):
                 item_list_schema_present = True
-            if _is_product_node(node):
-                product_schema_count += 1
-                if _identifier_matches(node, ean):
-                    locations.append("JSON-LD Product identifier")
-                    break
+        product_nodes = list(_walk_product_nodes_outside_itemlist(parsed))
+        product_schema_count += len(product_nodes)
+        for node in product_nodes:
+            if _identifier_matches(node, ean):
+                locations.append("JSON-LD Product identifier")
+                break
         if "JSON-LD Product identifier" in locations:
             break
 
@@ -177,7 +196,7 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
         attrs = _parse_attributes(tag)
         label = " ".join((attrs.get("itemprop", ""), attrs.get("property", ""), attrs.get("name", ""))).lower()
         value = _digits(attrs.get("content", ""))
-        if value == ean and not item_list_schema_present and any(token in label for token in ("gtin", "ean", "barcode", "sku", "retailer_item_id", "product_id")):
+        if value == ean and (not item_list_schema_present or product_schema_count == 1) and any(token in label for token in ("gtin", "ean", "barcode", "sku", "retailer_item_id", "product_id")):
             locations.append("Product identifier meta tag")
             break
     if locations:
@@ -195,14 +214,14 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
     product_path = bool(re.search(r"/(p|product|producto|productos|item|articulo|shop)/|\.html?$", path))
     html_lower = html_raw.lower()
     has_product_marker = (
-        (product_schema_count == 1 and not item_list_schema_present)
-        or 'property="og:type" content="product"' in html_lower
+        product_schema_count == 1
+        or ('property="og:type" content="product"' in html_lower and not item_list_schema_present)
         or "product:price" in html_lower
         or "add to cart" in html_lower
         or "agregar al carrito" in html_lower
         or "añadir al carrito" in html_lower
         or "comprar ahora" in html_lower
-    ) and not item_list_schema_present
+    ) and (not item_list_schema_present or product_schema_count == 1)
     has_price = bool(re.search(r"\$\s*\d[\d\.,]*", html_raw)) or '"price"' in html_lower
     if product_path and has_product_marker and has_price:
         return {
