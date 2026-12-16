@@ -3,6 +3,7 @@ import unittest
 from extractor_core import (
     canonical_url_key,
     classify_store_analysis,
+    is_valid_ean13,
     merge_url_record,
     product_ean_evidence,
     root_domain,
@@ -11,6 +12,17 @@ from extractor_core import (
 
 
 EAN = "4006381333931"
+
+
+class EanChecksumTests(unittest.TestCase):
+    def test_valid_ean13(self):
+        self.assertTrue(is_valid_ean13("4006381333931"))
+
+    def test_invalid_ean13_checksum(self):
+        self.assertFalse(is_valid_ean13("4006381333932"))
+
+    def test_invalid_ean13_length(self):
+        self.assertFalse(is_valid_ean13("400638133393"))
 
 
 class CanonicalUrlTests(unittest.TestCase):
