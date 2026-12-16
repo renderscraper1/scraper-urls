@@ -368,20 +368,25 @@ def verificar_url_con_ean(
         html_raw = resp.text
         ean = item_ean["ean"]
 
-        if ean not in html_raw:
+        evidencia = product_ean_evidence(html_raw, ean, url_final)
+        if not evidencia.get("valid"):
             with PRINT_LOCK:
-                print(f"  [sin-ean] {dom_final} -> HTTP 200 pero el código {ean} no está en el HTML")
+                print(f"  [sin-ean-producto] {dom_final} -> el EAN {ean} no está identificado en los datos del producto")
             return resultado
 
         html_lower = html_raw.lower()
         headers_lower = " ".join(f"{k}:{v}" for k, v in resp.headers.items()).lower()
 
         ubicaciones = analizar_ubicacion_ean(html_raw, ean)
+        for ubicacion in evidencia.get("locations", []):
+            if ubicacion not in ubicaciones:
+                ubicaciones.append(ubicacion)
         plataforma = detectar_plataforma(html_lower, headers_lower)
         tiene_precio = bool(re.search(r"\$\s*\d[\d\.,]*", html_raw)) or ('"price"' in html_lower)
 
         resultado["ean_presente_en_html"] = True
         resultado["ubicacion_ean"] = ubicaciones
+        resultado["evidencia_ean"] = {"method": evidencia.get("method"), "confidence": evidencia.get("confidence")}
         resultado["plataforma"] = plataforma
         resultado["tiene_precio_visible"] = tiene_precio
         resultado["_html_raw"] = html_raw
