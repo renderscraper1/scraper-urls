@@ -996,12 +996,24 @@ def main() -> None:
             status = classify_store_analysis(analysis)
         clasificaciones[raiz] = status
         info["clasificacion_tienda"] = status
+        preserved_analysis = analysis or (cached.get("analysis") if isinstance(cached, dict) else {}) or {}
+        preserved_reason = (
+            preserved_analysis.get("motivo_descarte", "")
+            if isinstance(preserved_analysis, dict) else ""
+        ) or (cached.get("reason", "") if isinstance(cached, dict) else "")
+        old_retry_at = str(cached.get("retry_at") or "") if isinstance(cached, dict) else ""
+        if status == "UNKNOWN":
+            retry_at = old_retry_at if old_retry_at > datetime.now(timezone.utc).isoformat() else (
+                datetime.now(timezone.utc) + timedelta(hours=12)
+            ).isoformat()
+        else:
+            retry_at = None
         store_state[raiz] = {
             "status": status,
-            "analysis": analysis,
-            "reason": analysis.get("motivo_descarte", "") if isinstance(analysis, dict) else "",
+            "analysis": preserved_analysis,
+            "reason": preserved_reason,
             "updated_at": datetime.now(timezone.utc).isoformat(),
-            "retry_at": (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat() if status == "UNKNOWN" else None,
+            "retry_at": retry_at,
         }
 
     review_data = {}
@@ -1029,21 +1041,23 @@ def main() -> None:
         status = str(cached.get("status") or "UNKNOWN").upper()
         retry_at = str(cached.get("retry_at") or "")
         if status == "UNKNOWN" and (not retry_at or retry_at <= datetime.now(timezone.utc).isoformat()):
-            sample_record = review_items[0][1]
             sample_html = ""
-            try:
-                sample_response = requests.get(
-                    sample_record.get("url", ""),
-                    headers=HEADERS_HTTP,
-                    timeout=(8, 14),
-                    allow_redirects=True,
-                )
-                if sample_response.status_code == 200:
-                    sample_html = sample_response.text[:2_000_000]
-            except requests.RequestException as exc:
-                print(f"[Revision] No se pudo recuperar HTML de {review_domain}: {type(exc).__name__}")
-            sample_ean = str(sample_record.get("ean_buscado") or sample_record.get("ean") or "")
-            analysis = analizar_tienda_con_gemini(review_domain, sample_html, sample_ean) if sample_html and sample_ean else {}
+            sample_ean = ""
+            for sample_record in [entry[1] for entry in review_items[:5]]:
+                sample_ean = str(sample_record.get("ean_buscado") or sample_record.get("ean") or "")
+                try:
+                    sample_response = get_con_redirecciones_seguras(sample_record.get("url", ""))
+                    if sample_response is not None:
+                        try:
+                            if sample_response.status_code == 200:
+                                sample_html = sample_response.text[:2_000_000]
+                        finally:
+                            sample_response.close()
+                except requests.RequestException as exc:
+                    print(f"[Revision] No se pudo recuperar HTML de {review_domain}: {type(exc).__name__}")
+                if sample_html:
+                    break
+            analysis = analizar_tienda_con_gemini(review_domain, sample_html, sample_ean) if sample_html and sample_ean else {};
             status = classify_store_analysis(analysis)
             cached = {
                 "status": status,
@@ -1099,7 +1113,7 @@ def main() -> None:
             rejected["motivo_clasificacion"] = (por_tienda.get(domain, {}).get("analisis_gemini") or {}).get("motivo_descarte", "Dominio no comercial")
             rejected_data[key] = rejected
             urls_previas_map.pop(key, None)
-        elif status == "UNKNOWN" and key in new_url_keys and key not in legacy_url_keys:
+        elif status == "UNKNOWN":
             review = dict(item)
             review["clasificacion"] = "UNKNOWN"
             review["motivo_clasificacion"] = "Clasificación comercial no concluyente; pendiente de reintento"
