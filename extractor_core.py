@@ -185,7 +185,7 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
         if "JSON-LD Product identifier" in locations:
             break
 
-    if locations and product_schema_count == 1 and not item_list_schema_present:
+    if locations and product_schema_count == 1:
         return {"valid": True, "locations": locations, "confidence": "high", "method": "structured_product_identifier"}
 
     # A Product identifier found inside an ItemList is not a product-page identifier.
