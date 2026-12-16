@@ -974,10 +974,14 @@ def main() -> None:
         u_item.pop("_html_raw", None)
 
     salida = {
-        "total_eans_buscados": total_eans_previos + len(muestra),
+        "schema_version": 2,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "total_eans_buscados": len(estado_eans),
         "total_urls_candidatas_visitadas": total_candidatas_previas + len(urls_candidatas),
         "total_urls_con_ean_verificado": len(todas_urls_combinadas),
         "total_tiendas_distintas": len(tiendas_ordenadas),
+        "total_urls_en_revision": len(review_data),
+        "total_urls_descartadas": len(rejected_data),
         "tiendas_agrupadas": tiendas_ordenadas,
         "todas_las_urls_verificadas": todas_urls_combinadas,
     }
@@ -985,8 +989,26 @@ def main() -> None:
     guardar_atomico_texto(OUTPUT_JSON, json.dumps(salida, ensure_ascii=False, indent=2))
     guardar_atomico_texto(
         OUTPUT_TXT,
-        "\n".join(u["url"] for u in todas_urls_combinadas) + ("\n" if todas_urls_combinadas else ""),
+        "\n".join(sorted({u["url"] for u in todas_urls_combinadas if u.get("url")})) + ("\n" if todas_urls_combinadas else ""),
     )
+    atomic_write_json("urls_en_revision.json", {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "total": len(review_data),
+        "urls": list(review_data.values()),
+    })
+    atomic_write_json("urls_descartadas.json", {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "total": len(rejected_data),
+        "urls": list(rejected_data.values()),
+    })
+    atomic_write_json("store_classification_state.json", store_state)
+    atomic_write_json("ean_processing_state.json", estado_eans)
+
+    # Telegram informa sólo URLs que superaron la clasificación de tienda real.
+    urls_verificadas = [
+        item for item in urls_verificadas
+        if (canonical_url_key(item.get("url", "")) or item.get("url", "")) in urls_previas_map
+    ]
 
     print("\n" + "=" * 82)
     print(
