@@ -679,17 +679,27 @@ def main() -> None:
             estado_eans = json.load(f)
     if not isinstance(estado_eans, dict):
         raise RuntimeError("ean_processing_state.json tiene formato inválido; se detiene sin sobrescribir.")
+    store_state_persisted = {}
+    if os.path.exists("store_classification_state.json"):
+        with open("store_classification_state.json", "r", encoding="utf-8") as f:
+            store_state_persisted = json.load(f)
+    if not isinstance(store_state_persisted, dict):
+        raise RuntimeError("store_classification_state.json tiene formato inválido.")
+    dominios_no_comerciales = {
+        domain for domain, item in store_state_persisted.items()
+        if isinstance(item, dict) and item.get("status") == "NON_RETAIL"
+    }
 
     print(f"\n[1/3] Seleccionando {cant} EANs pendientes desde Supabase...")
     muestra, ya_conocidos = obtener_eans_muestra(cantidad=cant, estado_eans=estado_eans)
-    print(f"      Cadenas ya scrapeadas en productos_validos (omitidas): {len(ya_conocidos)} dominios")
+    ya_conocidos.update(dominios_no_comerciales)
+    print(f"      Dominios omitidos por Supabase + clasificación no comercial: {len(ya_conocidos)}")
 
     urls_candidatas: Dict[str, Dict[str, str]] = {}
     sesion = crear_sesion_busqueda()
 
     print(f"\n[2/3] Buscando {len(muestra)} EANs exactos en la web...")
     for idx, item in enumerate(muestra, 1):
-        urls_raw, diag = buscar_urls_por_ean(sesion, item["ean"])
         estado_eans[item["ean"]] = {
             "status": "SEARCHING",
             "producto": item.get("nombre", ""),
@@ -697,6 +707,9 @@ def main() -> None:
             "last_attempt": datetime.now(timezone.utc).isoformat(),
             "retry_at": None,
         }
+        atomic_write_json("ean_processing_state.json", estado_eans)
+        urls_raw, diag = buscar_urls_por_ean(sesion, item["ean"])
+        estado_eans[item["ean"]]["search_ok"] = ("HTTP 200" in diag)
         atomic_write_json("ean_processing_state.json", estado_eans)
         nuevas_en_paso = 0
         for u_raw in urls_raw:
@@ -742,12 +755,15 @@ def main() -> None:
     }
     for item in muestra:
         ean = item["ean"]
-        diag_status = next(
-            (line for line in []), ""
-        )
         current_status = estado_eans.get(ean, {})
         if ean in eans_verificados:
             current_status.update({"status": "PROCESSED", "retry_at": None, "verified_at": datetime.now(timezone.utc).isoformat()})
+        elif not current_status.get("search_ok"):
+            current_status.update({
+                "status": "FAILED",
+                "retry_at": (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat(),
+                "verified_at": datetime.now(timezone.utc).isoformat(),
+            })
         else:
             current_status.update({
                 "status": "NO_RESULTS",
