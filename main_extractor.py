@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import os
 import random
 import re
@@ -10,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote_plus, unquote, urlparse, parse_qsl, urlencode, urlunparse
+from urllib.parse import quote_plus, unquote, urlparse, parse_qsl, urlencode, urlunparse, urljoin
 
 import requests
 from google import genai
@@ -353,6 +354,39 @@ def analizar_ubicacion_ean(html_raw: str, ean: str) -> List[str]:
     return ubicaciones
 
 
+def host_publico_para_fetch(host: str) -> bool:
+    host = (host or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return "." in host
+
+
+def get_con_redirecciones_seguras(url: str, max_redirects: int = 5):
+    current = url
+    for _ in range(max_redirects + 1):
+        parsed = urlparse(current)
+        if parsed.scheme not in {"http", "https"} or not host_publico_para_fetch(parsed.hostname or ""):
+            return None
+        response = requests.get(
+            current,
+            headers=HEADERS_HTTP,
+            timeout=(8, 16),
+            allow_redirects=False,
+        )
+        if response.status_code in (301, 302, 303, 307, 308):
+            location = response.headers.get("Location")
+            response.close()
+            if not location:
+                return None
+            current = urljoin(current, location)
+            continue
+        return response
+    return None
+
+
 def verificar_url_con_ean(
     url: str,
     item_ean: Any,
@@ -379,7 +413,9 @@ def verificar_url_con_ean(
     }
 
     try:
-        resp = requests.get(url, headers=HEADERS_HTTP, timeout=(8, 16), allow_redirects=True)
+        resp = get_con_redirecciones_seguras(url)
+        if resp is None:
+            return resultado
         resultado["http_status"] = resp.status_code
         url_final = limpiar_url(resp.url) or url
         dom_final = extraer_dominio(url_final)
