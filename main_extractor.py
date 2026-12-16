@@ -480,9 +480,20 @@ def verificar_url_con_ean(
         resultado["_html_raw"] = html_raw
         with PRINT_LOCK:
             print(f"  [OK EAN PRODUCTO] {url_final} | {raiz_final} | EANs: {', '.join(resultado['eans_asociados'])}")
+    except requests.RequestException as e:
+        resultado["_retryable_failure"] = True
+        with PRINT_LOCK:
+            print(f"  [error-http] {resultado['dominio']} -> {type(e).__name__}")
     except Exception as e:
+        resultado["_retryable_failure"] = True
         with PRINT_LOCK:
             print(f"  [error ] {resultado['dominio']} -> {type(e).__name__}")
+    finally:
+        try:
+            if "resp" in locals() and resp is not None:
+                resp.close()
+        except Exception:
+            pass
     return resultado
 
 
@@ -801,17 +812,21 @@ def main() -> None:
     print(f"\n[3/3] Entrando al análisis de {len(urls_candidatas)} URLs candidatas nuevas en paralelo (workers: {max_workers})...")
     urls_verificadas: List[Dict[str, Any]] = []
 
+    eans_con_error_temporal = set()
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futuros = {
-            pool.submit(verificar_url_con_ean, candidate["url"], list(candidate["items"].values()), ya_conocidos): candidate["url"]
+            pool.submit(verificar_url_con_ean, candidate["url"], list(candidate["items"].values()), ya_conocidos): candidate
             for candidate in urls_candidatas.values()
         }
         for fut in as_completed(futuros):
+            candidate = futuros[fut]
             res = fut.result()
             if res.get("ean_presente_en_html"):
                 final_key = canonical_url_key(res.get("url", ""))
                 if final_key:
                     urls_verificadas.append(res)
+            elif res.get("_retryable_failure") or res.get("http_status") in {408, 425, 429, 500, 502, 503, 504}:
+                eans_con_error_temporal.update(candidate["items"].keys())
 
     # Deduplicar también después de resolver redirecciones. Una URL final puede
     # haberse descubierto mediante distintas URLs de Yahoo o EAN distintos.
@@ -837,16 +852,19 @@ def main() -> None:
         current_status = estado_eans.get(ean, {})
         if ean in eans_verificados:
             current_status.update({"status": "PROCESSED", "retry_at": None, "verified_at": datetime.now(timezone.utc).isoformat()})
-        elif not current_status.get("search_ok"):
+        elif not current_status.get("search_ok") or ean in eans_con_error_temporal:
             current_status.update({
                 "status": "FAILED",
                 "retry_at": (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat(),
                 "verified_at": datetime.now(timezone.utc).isoformat(),
             })
         else:
+            has_candidates = int(current_status.get("candidate_count", 0)) > 0
             current_status.update({
-                "status": "NO_VALID_PRODUCT_URL" if current_status.get("candidate_count", 0) else "NO_RESULTS",
-                "retry_at": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
+                "status": "NO_VALID_PRODUCT_URL" if has_candidates else "NO_RESULTS",
+                "retry_at": (
+                    datetime.now(timezone.utc) + timedelta(days=30 if has_candidates else 45)
+                ).isoformat(),
                 "verified_at": datetime.now(timezone.utc).isoformat(),
             })
         estado_eans[ean] = current_status
