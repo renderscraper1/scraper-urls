@@ -952,6 +952,79 @@ def main() -> None:
                 if key:
                     target[key] = record
 
+    # Re-evaluar periódicamente las URLs en revisión. Así UNKNOWN no se vuelve
+    # permanente ni provoca que el buscador descubra la misma URL en cada corrida.
+    review_by_domain: Dict[str, List[Tuple[str, Dict[str, Any]]]] = defaultdict(list)
+    for review_key, review_item in review_data.items():
+        review_domain = str(review_item.get("dominio_raiz") or dominio_raiz(review_item.get("url", "")))
+        if review_domain:
+            review_by_domain[review_domain].append((review_key, review_item))
+
+    for review_domain, review_items in review_by_domain.items():
+        cached = store_state.get(review_domain, {})
+        status = str(cached.get("status") or "UNKNOWN").upper()
+        retry_at = str(cached.get("retry_at") or "")
+        if status == "UNKNOWN" and (not retry_at or retry_at <= datetime.now(timezone.utc).isoformat()):
+            sample_record = review_items[0][1]
+            sample_html = ""
+            try:
+                sample_response = requests.get(
+                    sample_record.get("url", ""),
+                    headers=HEADERS_HTTP,
+                    timeout=(8, 14),
+                    allow_redirects=True,
+                )
+                if sample_response.status_code == 200:
+                    sample_html = sample_response.text[:2_000_000]
+            except requests.RequestException as exc:
+                print(f"[Revision] No se pudo recuperar HTML de {review_domain}: {type(exc).__name__}")
+            sample_ean = str(sample_record.get("ean_buscado") or sample_record.get("ean") or "")
+            analysis = analizar_tienda_con_gemini(review_domain, sample_html, sample_ean) if sample_html and sample_ean else {}
+            status = classify_store_analysis(analysis)
+            cached = {
+                "status": status,
+                "analysis": analysis,
+                "reason": analysis.get("motivo_descarte", "Sin evidencia concluyente") if isinstance(analysis, dict) else "Sin evidencia concluyente",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "retry_at": (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat() if status == "UNKNOWN" else None,
+            }
+            store_state[review_domain] = cached
+            clasificaciones[review_domain] = status
+            print(f"[Revision] {review_domain}: {status}")
+
+        if status == "RETAIL":
+            for review_key, review_item in review_items:
+                promoted = dict(review_item)
+                promoted.pop("clasificacion", None)
+                promoted.pop("motivo_clasificacion", None)
+                urls_previas_map[review_key] = promoted
+                review_data.pop(review_key, None)
+                group = por_tienda[review_domain]
+                group["dominio"] = review_domain
+                group["plataforma"] = promoted.get("plataforma") or group.get("plataforma", "")
+                group["analisis_gemini"] = cached.get("analysis") or group.get("analisis_gemini", {})
+                group["clasificacion_tienda"] = "RETAIL"
+                sample_url = promoted.get("url", "")
+                if sample_url not in group["_urls_vistas"]:
+                    group["_urls_vistas"].add(sample_url)
+                    group["urls_muestra"].append({
+                        "url": sample_url,
+                        "ean": promoted.get("ean_buscado", ""),
+                        "eans_asociados": promoted.get("eans_asociados") or [promoted.get("ean_buscado", "")],
+                        "producto": promoted.get("producto_referencia", ""),
+                        "rubro": promoted.get("rubro", ""),
+                        "ubicacion_ean": promoted.get("ubicacion_ean", []),
+                        "tiene_precio_visible": promoted.get("tiene_precio_visible", False),
+                    })
+                    group["ubicaciones_ean_detectadas"].update(promoted.get("ubicacion_ean") or [])
+        elif status == "NON_RETAIL":
+            for review_key, review_item in review_items:
+                rejected = dict(review_item)
+                rejected["clasificacion"] = "NON_RETAIL"
+                rejected["motivo_clasificacion"] = cached.get("reason") or "Dominio no comercial"
+                rejected_data[review_key] = rejected
+                review_data.pop(review_key, None)
+
     new_url_keys = {canonical_url_key(item.get("url", "")) or item.get("url", "") for item in urls_verificadas}
     for key, item in list(urls_previas_map.items()):
         domain = item.get("dominio_raiz") or dominio_raiz(item.get("url", ""))
