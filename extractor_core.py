@@ -14,7 +14,7 @@ TRACKING_KEYS = {
 }
 IDENTIFIER_KEYS = {
     "gtin", "gtin8", "gtin12", "gtin13", "gtin14", "ean", "barcode",
-    "sku", "mpn", "productid", "product_id", "retailer_item_id",
+    "sku", "mpn", "productid", "product_id", "productidentifier", "identifier", "retailer_item_id",
 }
 PRODUCT_TYPES = {"product", "individualproduct", "productmodel"}
 MULTI_LABEL_SUFFIXES = {
@@ -134,7 +134,7 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
         return {"valid": False, "locations": [], "confidence": "none", "method": "none"}
 
     locations: List[str] = []
-    product_schema_present = False
+    product_schema_count = 0
     scripts = re.findall(
         r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
         html_raw, flags=re.DOTALL | re.IGNORECASE,
@@ -146,7 +146,7 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
             continue
         for node in _walk_json(parsed):
             if _is_product_node(node):
-                product_schema_present = True
+                product_schema_count += 1
                 if _identifier_matches(node, ean):
                     locations.append("JSON-LD Product identifier")
                     break
@@ -179,7 +179,7 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
     product_path = bool(re.search(r"/(p|product|producto|productos|item|articulo|shop)/|\.html?$", path))
     html_lower = html_raw.lower()
     has_product_marker = (
-        product_schema_present
+        product_schema_count == 1
         or 'property="og:type" content="product"' in html_lower
         or "product:price" in html_lower
         or "add to cart" in html_lower
@@ -188,7 +188,7 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
         or "comprar ahora" in html_lower
     )
     has_price = bool(re.search(r"\$\s*\d[\d\.,]*", html_raw)) or '"price"' in html_lower
-    if product_path and (has_product_marker or has_price):
+    if product_path and has_product_marker and has_price:
         return {
             "valid": True,
             "locations": ["Visible EAN in product detail page"],
@@ -250,5 +250,23 @@ def merge_url_record(existing: Dict[str, Any], incoming: Mapping[str, Any]) -> D
     related = list(dict.fromkeys(str(value) for value in related if value))
     if incoming_ean and incoming_ean not in related:
         related.append(incoming_ean)
+    incoming_related = incoming.get("eans_asociados") or []
+    for value in incoming_related:
+        value = str(value)
+        if value and value not in related:
+            related.append(value)
     record["eans_asociados"] = related
+
+    relations = list(record.get("relaciones_ean") or [])
+    known_relation_eans = {str(x.get("ean")) for x in relations if isinstance(x, dict)}
+    for relation in incoming.get("relaciones_ean") or []:
+        if isinstance(relation, dict) and str(relation.get("ean")) not in known_relation_eans:
+            relations.append(relation)
+            known_relation_eans.add(str(relation.get("ean")))
+    if relations:
+        record["relaciones_ean"] = relations
+    evidence = dict(record.get("evidencia_ean") or {})
+    evidence.update(incoming.get("evidencia_ean") or {})
+    if evidence:
+        record["evidencia_ean"] = evidence
     return record
