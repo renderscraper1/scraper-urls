@@ -338,16 +338,21 @@ def analizar_ubicacion_ean(html_raw: str, ean: str) -> List[str]:
 
 def verificar_url_con_ean(
     url: str,
-    item_ean: Dict[str, str],
+    item_ean: Any,
     excluir_raices: Set[str],
 ) -> Dict[str, Any]:
+    items_ean = item_ean if isinstance(item_ean, list) else [item_ean]
+    items_ean = [item for item in items_ean if item]
+    if not items_ean:
+        return {"ean_presente_en_html": False}
+    principal = items_ean[0]
     resultado: Dict[str, Any] = {
         "url": url,
         "dominio": extraer_dominio(url),
         "dominio_raiz": dominio_raiz(extraer_dominio(url)),
-        "ean_buscado": item_ean["ean"],
-        "producto_referencia": item_ean["nombre"],
-        "rubro": item_ean["rubro"],
+        "ean_buscado": principal["ean"],
+        "producto_referencia": principal["nombre"],
+        "rubro": principal["rubro"],
         "ean_presente_en_html": False,
         "ubicacion_ean": [],
         "plataforma": "",
@@ -357,58 +362,73 @@ def verificar_url_con_ean(
     }
 
     try:
-        resp = requests.get(url, headers=HEADERS_HTTP, timeout=14)
+        resp = requests.get(url, headers=HEADERS_HTTP, timeout=(8, 16), allow_redirects=True)
         resultado["http_status"] = resp.status_code
         url_final = limpiar_url(resp.url) or url
         dom_final = extraer_dominio(url_final)
         raiz_final = dominio_raiz(dom_final)
-
         if raiz_final in excluir_raices or raiz_final in DOMINIOS_IGNORAR:
             return resultado
-
         resultado["url"] = url_final
         resultado["dominio"] = dom_final
         resultado["dominio_raiz"] = raiz_final
-
         if resp.status_code != 200:
             return resultado
 
         html_raw = resp.text
-        ean = item_ean["ean"]
-
-        evidencia = product_ean_evidence(html_raw, ean, url_final)
-        if not evidencia.get("valid"):
+        coincidencias = []
+        for item in items_ean:
+            ean_actual = item["ean"]
+            evidencia_actual = product_ean_evidence(html_raw, ean_actual, url_final)
+            if evidencia_actual.get("valid"):
+                coincidencias.append({
+                    "ean": ean_actual,
+                    "producto": item.get("nombre", ""),
+                    "rubro": item.get("rubro", ""),
+                    "evidencia": evidencia_actual,
+                })
+        if not coincidencias:
             with PRINT_LOCK:
-                print(f"  [sin-ean-producto] {dom_final} -> el EAN {ean} no está identificado en los datos del producto")
+                print(f"  [sin-ean-producto] {dom_final} -> no hay EAN vinculado a datos de producto")
             return resultado
 
+        ean = coincidencias[0]["ean"]
+        evidencia = coincidencias[0]["evidencia"]
         html_lower = html_raw.lower()
         headers_lower = " ".join(f"{k}:{v}" for k, v in resp.headers.items()).lower()
-
-        ubicaciones = analizar_ubicacion_ean(html_raw, ean)
-        for ubicacion in evidencia.get("locations", []):
+        ubicaciones = []
+        for coincidencia in coincidencias:
+            for ubicacion in coincidencia["evidencia"].get("locations", []):
+                if ubicacion not in ubicaciones:
+                    ubicaciones.append(ubicacion)
+        # Retener la explicación antigua cuando aporta datos, pero no usarla como criterio de aceptación.
+        for ubicacion in analizar_ubicacion_ean(html_raw, ean):
             if ubicacion not in ubicaciones:
                 ubicaciones.append(ubicacion)
+
         plataforma = detectar_plataforma(html_lower, headers_lower)
         tiene_precio = bool(re.search(r"\$\s*\d[\d\.,]*", html_raw)) or ('"price"' in html_lower)
-
         resultado["ean_presente_en_html"] = True
+        resultado["ean_buscado"] = ean
+        resultado["eans_asociados"] = list(dict.fromkeys(x["ean"] for x in coincidencias))
+        resultado["relaciones_ean"] = coincidencias
+        resultado["evidencia_ean"] = {
+            x["ean"]: {
+                "method": x["evidencia"].get("method"),
+                "confidence": x["evidencia"].get("confidence"),
+            } for x in coincidencias
+        }
+        resultado["producto_referencia"] = coincidencias[0]["producto"]
+        resultado["rubro"] = coincidencias[0]["rubro"]
         resultado["ubicacion_ean"] = ubicaciones
-        resultado["evidencia_ean"] = {"method": evidencia.get("method"), "confidence": evidencia.get("confidence")}
         resultado["plataforma"] = plataforma
         resultado["tiene_precio_visible"] = tiene_precio
         resultado["_html_raw"] = html_raw
-
         with PRINT_LOCK:
-            print(
-                f"  [OK EAN] {url_final}\n"
-                f"           Tienda: {raiz_final} | Plataforma: {plataforma} | "
-                f"EAN en: {', '.join(ubicaciones)} | Precio: {'SÍ' if tiene_precio else 'NO'}"
-            )
+            print(f"  [OK EAN PRODUCTO] {url_final} | {raiz_final} | EANs: {', '.join(resultado['eans_asociados'])}")
     except Exception as e:
         with PRINT_LOCK:
             print(f"  [error ] {resultado['dominio']} -> {type(e).__name__}")
-
     return resultado
 
 
@@ -687,8 +707,10 @@ def main() -> None:
             if not clave_url or clave_url in urls_conocidas:
                 continue
             if clave_url not in urls_candidatas:
-                urls_candidatas[clave_url] = {"url": u_limpia, "item": item}
+                urls_candidatas[clave_url] = {"url": u_limpia, "items": {item["ean"]: item}}
                 nuevas_en_paso += 1
+            else:
+                urls_candidatas[clave_url]["items"][item["ean"]] = item
 
         print(
             f"      ({idx}/{len(muestra)}) [{item['cat1']}] {item['ean']} "
@@ -702,7 +724,7 @@ def main() -> None:
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futuros = {
-            pool.submit(verificar_url_con_ean, candidate["url"], candidate["item"], ya_conocidos): candidate["url"]
+            pool.submit(verificar_url_con_ean, candidate["url"], list(candidate["items"].values()), ya_conocidos): candidate["url"]
             for candidate in urls_candidatas.values()
         }
         for fut in as_completed(futuros):
@@ -714,7 +736,10 @@ def main() -> None:
 
     # Persistir el resultado de cada EAN: éxito definitivo, sin resultados con reintento,
     # o fallo transitorio. Un SEARCHING abandonado se vuelve elegible al siguiente ciclo.
-    eans_verificados = {u.get("ean_buscado") for u in urls_verificadas}
+    eans_verificados = {
+        ean for u in urls_verificadas
+        for ean in (u.get("eans_asociados") or [u.get("ean_buscado")])
+    }
     for item in muestra:
         ean = item["ean"]
         diag_status = next(
