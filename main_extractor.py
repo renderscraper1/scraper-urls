@@ -868,9 +868,11 @@ def main() -> None:
             grupo["urls_muestra"].append({
                 "url": item["url"],
                 "ean": item["ean_buscado"],
+                "eans_asociados": item.get("eans_asociados") or [item["ean_buscado"]],
                 "producto": item["producto_referencia"],
                 "rubro": item["rubro"],
                 "ubicacion_ean": item["ubicacion_ean"],
+                "evidencia_ean": item.get("evidencia_ean", {}),
                 "tiene_precio_visible": item["tiene_precio_visible"],
             })
 
