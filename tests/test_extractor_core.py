@@ -56,6 +56,26 @@ class ProductEvidenceTests(unittest.TestCase):
         self.assertTrue(result["valid"])
         self.assertEqual(result["confidence"], "high")
 
+    def test_visible_ean_from_related_itemlist_is_not_primary_product(self):
+        page = f"""
+        <html><head><meta property="og:type" content="product"></head>
+        <script type="application/ld+json">
+        {{
+          "@context":"https://schema.org",
+          "@graph":[
+            {{"@type":"Product","name":"Producto principal","sku":"SKU-123"}},
+            {{"@type":"ItemList","itemListElement":[
+              {{"@type":"Product","name":"Producto relacionado","gtin13":"{EAN}"}}
+            ]}}
+          ]
+        }}
+        </script>
+        <body><h1>Producto principal</h1><p>Relacionado: {EAN}</p>
+        <div>$ 100</div><button>Agregar al carrito</button></body></html>
+        """
+        result = product_ean_evidence(page, EAN, "https://shop.com.ar/product/principal")
+        self.assertFalse(result["valid"])
+
     def test_primary_product_schema_survives_unrelated_itemlist(self):
         page = f"""
         <html><script type="application/ld+json">
