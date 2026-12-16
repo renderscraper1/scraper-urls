@@ -219,9 +219,12 @@ def classify_store_analysis(analysis: Optional[Mapping[str, Any]]) -> str:
     if analysis.get("es_tienda_real") is False:
         explicit_non_retail = (
             "comparador", "agregador", "base de datos", "directorio", "barcode",
-            "no es una tienda", "no vende", "no realiza ventas", "no permite la compra",
+            "no es una tienda", "no una tienda", "no es tienda", "no vende", "no realiza ventas",
+            "no permite la compra", "no venta directa", "no vende directamente",
+            "not a store", "not a retailer", "not transactional", "non-retail",
             "catálogo informativo", "catalogo informativo", "enlaces de afiliados",
-            "herramienta interna", "sitio informativo", "mantenimiento",
+            "herramienta interna", "sitio informativo", "motor de búsqueda informativo",
+            "motor de busqueda informativo", "mantenimiento",
         )
         if any(term in reason for term in explicit_non_retail):
             return "NON_RETAIL"
