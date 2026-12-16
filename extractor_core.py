@@ -135,6 +135,7 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
 
     locations: List[str] = []
     product_schema_count = 0
+    item_list_schema_present = False
     scripts = re.findall(
         r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
         html_raw, flags=re.DOTALL | re.IGNORECASE,
@@ -145,6 +146,10 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
         except (ValueError, TypeError):
             continue
         for node in _walk_json(parsed):
+            raw_type = node.get("@type", "") if isinstance(node, dict) else ""
+            types = raw_type if isinstance(raw_type, list) else [raw_type]
+            if any(str(value).split("/")[-1].lower() == "itemlist" for value in types):
+                item_list_schema_present = True
             if _is_product_node(node):
                 product_schema_count += 1
                 if _identifier_matches(node, ean):
@@ -153,7 +158,7 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
         if "JSON-LD Product identifier" in locations:
             break
 
-    if locations:
+    if locations and product_schema_count == 1 and not item_list_schema_present:
         return {"valid": True, "locations": locations, "confidence": "high", "method": "structured_product_identifier"}
 
     meta_tags = re.findall(r"<meta\b[^>]*>", html_raw, flags=re.IGNORECASE)
@@ -179,14 +184,14 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
     product_path = bool(re.search(r"/(p|product|producto|productos|item|articulo|shop)/|\.html?$", path))
     html_lower = html_raw.lower()
     has_product_marker = (
-        product_schema_count == 1
+        (product_schema_count == 1 and not item_list_schema_present)
         or 'property="og:type" content="product"' in html_lower
         or "product:price" in html_lower
         or "add to cart" in html_lower
         or "agregar al carrito" in html_lower
         or "añadir al carrito" in html_lower
         or "comprar ahora" in html_lower
-    )
+    ) and not item_list_schema_present
     has_price = bool(re.search(r"\$\s*\d[\d\.,]*", html_raw)) or '"price"' in html_lower
     if product_path and has_product_marker and has_price:
         return {
