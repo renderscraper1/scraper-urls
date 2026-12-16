@@ -19,7 +19,7 @@ from google import genai
 from google.genai import types
 from supabase import Client, create_client
 
-from extractor_core import canonical_url_key, classify_store_analysis, is_valid_ean13, merge_url_record, product_ean_evidence, should_process_ean
+from extractor_core import canonical_url_key, classify_store_analysis, is_valid_ean13, merge_url_record, product_ean_evidence, root_domain, should_process_ean
 
 OUTPUT_JSON = "urls_con_ean_verificado.json"
 OUTPUT_TXT = "urls_verificadas.txt"
@@ -47,6 +47,7 @@ DOMINIOS_IGNORAR = {
     "amazon.com", "ebay.com", "pinterest.com", "preciosclaros.gob.ar",
     "argentina.gob.ar", "vtex.com", "whatsapp.com", "twitter.com", "x.com",
     "linkedin.com", "apple.com", "tiendanube.com", "mitiendanube.com",
+    "barcode-list.com", "digit-eyes.com", "upcitemdb.com", "go-upc.com",
 }
 
 EXTENSIONES_IGNORAR = (".pdf", ".jpg", ".jpeg", ".png", ".webp", ".xml", ".xls", ".xlsx", ".csv")
@@ -75,13 +76,8 @@ def extraer_dominio(url: str) -> str:
 
 
 def dominio_raiz(netloc: str) -> str:
-    limpio = limpiar_netloc(netloc).removeprefix("www.")
-    partes = limpio.split(".")
-    if len(partes) >= 3 and partes[-2] in {"com", "net", "org", "gob", "edu"}:
-        return ".".join(partes[-3:])
-    if len(partes) >= 2:
-        return ".".join(partes[-2:])
-    return limpio
+    """Agrupa subdominios respetando sufijos públicos multilabel frecuentes."""
+    return root_domain(limpiar_netloc(netloc))
 
 
 def limpiar_url(url: str) -> str:
@@ -109,7 +105,7 @@ def es_url_candidata_valida(url: str, excluir_raices: Set[str]) -> bool:
     raiz = dominio_raiz(dom)
     if raiz in excluir_raices or raiz in DOMINIOS_IGNORAR:
         return False
-    if not (raiz.endswith(".ar") or raiz.endswith(".com")):
+    if not raiz.endswith((".ar", ".com", ".net", ".org", ".co.uk", ".com.au")):
         return False
     path_lower = urlparse(url).path.lower()
     if path_lower in ("", "/") or path_lower.endswith(EXTENSIONES_IGNORAR):
