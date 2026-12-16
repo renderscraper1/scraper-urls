@@ -9,12 +9,14 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Set, Tuple
-from urllib.parse import quote_plus, unquote, urlparse
+from urllib.parse import quote_plus, unquote, urlparse, parse_qsl, urlencode, urlunparse
 
 import requests
 from google import genai
 from google.genai import types
 from supabase import Client, create_client
+
+from extractor_core import canonical_url_key, classify_store_analysis, product_ean_evidence, should_process_ean
 
 OUTPUT_JSON = "urls_con_ean_verificado.json"
 OUTPUT_TXT = "urls_verificadas.txt"
@@ -80,17 +82,21 @@ def dominio_raiz(netloc: str) -> str:
 
 
 def limpiar_url(url: str) -> str:
-    """Elimina fragmentos # y parámetros de tracking innecesarios conservando la ruta real."""
-    parsed = urlparse(url.strip())
-    if not parsed.scheme.startswith("http") or not parsed.netloc:
+    """Elimina tracking sin perder parámetros funcionales del producto."""
+    try:
+        parsed = urlparse(url.strip())
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            return ""
+        netloc = limpiar_netloc(parsed.netloc)
+        tracking = {"gclid", "dclid", "fbclid", "gbraid", "wbraid", "msclkid", "srsltid", "yclid", "mc_cid", "mc_eid", "_ga", "_gl"}
+        pairs = [
+            (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if not k.lower().startswith("utm_") and k.lower() not in tracking
+        ]
+        pairs.sort(key=lambda item: (item[0].lower(), item[1]))
+        return urlunparse((parsed.scheme.lower(), netloc, parsed.path or "/", "", urlencode(pairs, doseq=True), ""))
+    except (TypeError, ValueError):
         return ""
-    netloc = limpiar_netloc(parsed.netloc)
-    ruta = parsed.path or "/"
-    if parsed.query and not any(
-        k in parsed.query.lower() for k in ("utm_", "gclid=", "fbclid=", "srsltid=")
-    ):
-        return f"{parsed.scheme}://{netloc}{ruta}?{parsed.query}"
-    return f"{parsed.scheme}://{netloc}{ruta}"
 
 
 def es_url_candidata_valida(url: str, excluir_raices: Set[str]) -> bool:
