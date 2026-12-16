@@ -166,7 +166,7 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
         attrs = _parse_attributes(tag)
         label = " ".join((attrs.get("itemprop", ""), attrs.get("property", ""), attrs.get("name", ""))).lower()
         value = _digits(attrs.get("content", ""))
-        if value == ean and any(token in label for token in ("gtin", "ean", "barcode", "sku", "retailer_item_id", "product_id")):
+        if value == ean and not item_list_schema_present and any(token in label for token in ("gtin", "ean", "barcode", "sku", "retailer_item_id", "product_id")):
             locations.append("Product identifier meta tag")
             break
     if locations:
