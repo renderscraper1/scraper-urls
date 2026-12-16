@@ -695,7 +695,7 @@ def main() -> None:
     ya_conocidos.update(dominios_no_comerciales)
     print(f"      Dominios omitidos por Supabase + clasificación no comercial: {len(ya_conocidos)}")
 
-    urls_candidatas: Dict[str, Dict[str, str]] = {}
+    urls_candidatas: Dict[str, Dict[str, Any]] = {}
     sesion = crear_sesion_busqueda()
 
     print(f"\n[2/3] Buscando {len(muestra)} EANs exactos en la web...")
