@@ -221,7 +221,7 @@ def product_ean_evidence(html_raw: str, ean: str, url: str = "") -> Dict[str, An
         or "agregar al carrito" in html_lower
         or "añadir al carrito" in html_lower
         or "comprar ahora" in html_lower
-    ) and (not item_list_schema_present or product_schema_count == 1)
+    ) and not item_list_schema_present
     has_price = bool(re.search(r"\$\s*\d[\d\.,]*", html_raw)) or '"price"' in html_lower
     if product_path and has_product_marker and has_price:
         return {
