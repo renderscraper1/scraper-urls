@@ -56,6 +56,24 @@ class ProductEvidenceTests(unittest.TestCase):
         self.assertTrue(result["valid"])
         self.assertEqual(result["confidence"], "high")
 
+    def test_primary_product_schema_survives_unrelated_itemlist(self):
+        page = f"""
+        <html><script type="application/ld+json">
+        {{
+          "@context":"https://schema.org",
+          "@graph":[
+            {{"@type":"Product","name":"Producto principal","gtin13":"{EAN}"}},
+            {{"@type":"ItemList","itemListElement":[
+              {{"@type":"Product","name":"Relacionado","gtin13":"1111111111111"}}
+            ]}}
+          ]
+        }}
+        </script></html>
+        """
+        result = product_ean_evidence(page, EAN, "https://shop.com.ar/product/item")
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["confidence"], "high")
+
     def test_ean_only_in_javascript_is_rejected(self):
         page = f"<html><script>window.analyticsCode='{EAN}';</script><body>Catálogo</body></html>"
         result = product_ean_evidence(page, EAN, "https://shop.com.ar/product/item")
