@@ -860,7 +860,12 @@ def main() -> None:
     # Ejecutar análisis con Gemini (solo 1 vez por dominio raíz nuevo que aún no tenga campo "analisis_gemini")
     print("\n[Gemini] Verificando análisis de tiendas con Gemini...")
     for raiz, info in por_tienda.items():
-        if not info.get("analisis_gemini"):
+        cached = store_state_persisted.get(raiz, {})
+        cached_status = cached.get("status") if isinstance(cached, dict) else None
+        if cached_status in {"RETAIL", "NON_RETAIL"}:
+            info["analisis_gemini"] = cached.get("analysis") or info.get("analisis_gemini") or {}
+            continue
+        if not info.get("analisis_gemini") or classify_store_analysis(info.get("analisis_gemini")) == "UNKNOWN":
             # Buscar una URL muestra con html_raw disponible
             html_raw_snippet = ""
             ean_usado = ""
@@ -897,11 +902,21 @@ def main() -> None:
 
     # No comerciales se excluyen; errores o falta de HTML quedan como UNKNOWN.
     clasificaciones = {}
+    store_state = dict(store_state_persisted)
     for raiz, info in por_tienda.items():
         analysis = info.get("analisis_gemini") or {}
-        status = classify_store_analysis(analysis)
+        cached = store_state.get(raiz, {})
+        status = cached.get("status") if isinstance(cached, dict) else None
+        if status not in {"RETAIL", "NON_RETAIL"}:
+            status = classify_store_analysis(analysis)
         clasificaciones[raiz] = status
         info["clasificacion_tienda"] = status
+        store_state[raiz] = {
+            "status": status,
+            "analysis": analysis,
+            "reason": analysis.get("motivo_descarte", "") if isinstance(analysis, dict) else "",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
 
     review_data = {}
     rejected_data = {}
@@ -944,16 +959,6 @@ def main() -> None:
         info["cantidad_urls_verificadas"] = len(info["urls_muestra"])
         if not info["urls_muestra"]:
             por_tienda.pop(domain, None)
-
-    store_state = {}
-    for domain, info in por_tienda.items():
-        analysis = info.get("analisis_gemini") or {}
-        store_state[domain] = {
-            "status": info.get("clasificacion_tienda", "UNKNOWN"),
-            "analysis": analysis,
-            "reason": analysis.get("motivo_descarte", ""),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
 
     tiendas_ordenadas = []
     for raiz, info in por_tienda.items():
