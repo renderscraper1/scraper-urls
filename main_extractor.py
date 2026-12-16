@@ -879,6 +879,66 @@ def main() -> None:
                 # Falta de HTML es desconocido, no es evidencia de tienda falsa.
                 info["analisis_gemini"] = {}
 
+    # No comerciales se excluyen; errores o falta de HTML quedan como UNKNOWN.
+    clasificaciones = {}
+    for raiz, info in por_tienda.items():
+        analysis = info.get("analisis_gemini") or {}
+        status = classify_store_analysis(analysis)
+        clasificaciones[raiz] = status
+        info["clasificacion_tienda"] = status
+
+    review_data = {}
+    rejected_data = {}
+    for filename, target in (("urls_en_revision.json", review_data), ("urls_descartadas.json", rejected_data)):
+        if os.path.exists(filename):
+            with open(filename, "r", encoding="utf-8") as f:
+                old_data = json.load(f)
+            records = old_data.get("urls", []) if isinstance(old_data, dict) else []
+            for record in records:
+                key = canonical_url_key(record.get("url", "")) or record.get("url", "")
+                if key:
+                    target[key] = record
+
+    new_url_keys = {canonical_url_key(item.get("url", "")) or item.get("url", "") for item in urls_verificadas}
+    for key, item in list(urls_previas_map.items()):
+        domain = item.get("dominio_raiz") or dominio_raiz(item.get("url", ""))
+        status = clasificaciones.get(domain, "UNKNOWN")
+        if status == "NON_RETAIL":
+            rejected = dict(item)
+            rejected["clasificacion"] = "NON_RETAIL"
+            rejected["motivo_clasificacion"] = (por_tienda.get(domain, {}).get("analisis_gemini") or {}).get("motivo_descarte", "Dominio no comercial")
+            rejected_data[key] = rejected
+            urls_previas_map.pop(key, None)
+        elif status == "UNKNOWN" and key in new_url_keys and key not in legacy_url_keys:
+            review = dict(item)
+            review["clasificacion"] = "UNKNOWN"
+            review["motivo_clasificacion"] = "Clasificación comercial no concluyente; pendiente de reintento"
+            review_data[key] = review
+            urls_previas_map.pop(key, None)
+        elif status == "RETAIL":
+            review_data.pop(key, None)
+            rejected_data.pop(key, None)
+
+    retained_keys = set(urls_previas_map.keys())
+    for domain, info in list(por_tienda.items()):
+        info["urls_muestra"] = [
+            sample for sample in info["urls_muestra"]
+            if (canonical_url_key(sample.get("url", "")) or sample.get("url", "")) in retained_keys
+        ]
+        info["cantidad_urls_verificadas"] = len(info["urls_muestra"])
+        if not info["urls_muestra"]:
+            por_tienda.pop(domain, None)
+
+    store_state = {}
+    for domain, info in por_tienda.items():
+        analysis = info.get("analisis_gemini") or {}
+        store_state[domain] = {
+            "status": info.get("clasificacion_tienda", "UNKNOWN"),
+            "analysis": analysis,
+            "reason": analysis.get("motivo_descarte", ""),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+
     tiendas_ordenadas = []
     for raiz, info in por_tienda.items():
         info.pop("_urls_vistas", None)
