@@ -6,6 +6,7 @@ import random
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -123,7 +124,11 @@ def cargar_urls_conocidas() -> Set[str]:
                 for u_item in data.get("todas_las_urls_verificadas", []):
                     u = u_item.get("url")
                     if u:
-                        conocidas.add(u.strip())
+                        known_url = u.strip()
+                        conocidas.add(known_url)
+                        key = canonical_url_key(known_url)
+                        if key:
+                            conocidas.add(key)
         except Exception as e:
             print(f"[Aviso] Error leyendo {OUTPUT_JSON}: {e}")
 
@@ -134,6 +139,9 @@ def cargar_urls_conocidas() -> Set[str]:
                     u = line.strip()
                     if u:
                         conocidas.add(u)
+                        key = canonical_url_key(u)
+                        if key:
+                            conocidas.add(key)
         except Exception as e:
             print(f"[Aviso] Error leyendo {OUTPUT_TXT}: {e}")
 
@@ -541,6 +549,9 @@ def guardar_atomico_texto(ruta_destino: str, contenido: str) -> None:
         except PermissionError:
             time.sleep(0.25)
     os.replace(tmp_path, ruta_destino)
+
+def atomic_write_json(path: str, payload: Any) -> None:
+    guardar_atomico_texto(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def enviar_notificacion_telegram(
